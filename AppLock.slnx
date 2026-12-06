@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AppLock.Core/AppLock.Core.csproj" />
+    <Project Path="src/AppLock.Launcher/AppLock.Launcher.csproj" />
+    <Project Path="src/AppLock.Service/AppLock.Service.csproj" />
+    <Project Path="src/AppLock.UI/AppLock.UI.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AppLock.DesktopProbe/AppLock.DesktopProbe.csproj" />
+    <Project Path="tests/AppLock.IpcTest/AppLock.IpcTest.csproj" />
+    <Project Path="tests/AppLock.LaunchTest/AppLock.LaunchTest.csproj" />
+    <Project Path="tests/AppLock.PasswordGuardTest/AppLock.PasswordGuardTest.csproj" />
+    <Project Path="tests/AppLock.SecureDesktopTest/AppLock.SecureDesktopTest.csproj" />
+    <Project Path="tests/AppLock.SelfTest/AppLock.SelfTest.csproj" />
+  </Folder>
+</Solution>

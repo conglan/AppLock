@@ -1,0 +1,735 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using AppLock.Core.Apps;
+using AppLock.Core.Config;
+using AppLock.Core.Ipc;
+using AppLock.Core.Logging;
+using AppLock.Core.Models;
+using AppLock.Core.Security;
+using AppLock.Core.SystemIntegration;
+using AppLock.UI.Services;
+using AppLock.UI.Views;
+using Microsoft.Win32;
+
+namespace AppLock.UI;
+
+public partial class MainWindow
+{
+    private AppLockConfig _config = new();
+    private readonly ObservableCollection<ProtectedApp> _apps = new();
+    private readonly ObservableCollection<LogRow> _logs = new();
+
+    /// <summary>
+    /// 配置是否已成功从服务读取。
+    /// 若为 false（服务未运行 / IPC 失败），_config 只是默认值，
+    /// 此时**禁止**回写配置，否则会用空配置覆盖磁盘上的真实配置（应用列表全部丢失）。
+    /// </summary>
+    private bool _configLoaded;
+
+    /// <summary>
+    /// 正在以代码方式同步 Toggle 状态（而非用户操作）。
+    /// 用于抑制 Changed 事件，避免「进入系统集成页」就重新执行 IFEO 注册、
+    /// 或弹出安全桌面风险确认框。
+    /// </summary>
+    private bool _syncingToggles;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        AppsListView.ItemsSource = _apps;
+        LogsListView.ItemsSource = _logs;
+
+        Loaded += OnLoaded;
+        Closing += OnClosing;
+    }
+
+    /// <summary>关闭窗口时隐藏到托盘，而不是退出程序。</summary>
+    private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        // 真正退出时（托盘菜单「退出」）不拦截
+        if (App.IsExiting) return;
+
+        e.Cancel = true;
+        Hide();
+    }
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        await LoadConfigAsync();
+        RefreshApps();
+        await RefreshLogsAsync();
+        UpdateStatus();
+
+        // 首次启动强制设置密码，避免出现「无密码保护」的空窗期。
+        // 仅在配置成功从服务读取时才提示：若服务未运行，_config 是默认值，
+        // 此时提示「首次设置密码」会误导用户（实际可能早已设置过）。
+        if (_configLoaded && !_config.PasswordConfigured)
+        {
+            _ = Dispatcher.BeginInvoke(new Action(PromptFirstTimePassword));
+        }
+    }
+
+    /// <summary>首次启动时引导设置密码。</summary>
+    private async void PromptFirstTimePassword()
+    {
+        MessageBox.Show(
+            "首次使用需要先设置应用锁密码。\n\n此密码用于打开受保护应用，请务必牢记。",
+            "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+
+        var dialog = new ChangePasswordWindow(requireOldPassword: false);
+        if (dialog.ShowDialog() == true)
+        {
+            // 密码走专用 IPC 命令，不塞进 _config（服务独有字段）
+            string hash = PasswordHasher.Hash(dialog.NewPassword);
+            string response = await ServiceClient.SetPasswordAsync(hash, string.Empty);
+
+            if (response == IpcResponses.Success)
+            {
+                _config.PasswordConfigured = true;
+                PasswordStatusText.Text = "已设置密码";
+            }
+            else
+            {
+                MessageBox.Show("设置密码失败：服务未响应。", "AppLock",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+        else
+        {
+            MessageBox.Show(
+                "未设置密码，应用保护功能将无法生效。\n可随时在「安全设置」中设置。",
+                "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    // ───────────────────────── 配置 ─────────────────────────
+
+    /// <summary>
+    /// 从服务读取配置（UI 以普通权限运行，无法直接读 ProgramData）。
+    /// 服务不可用时回退到本地读取（仅开发/管理员场景有效）。
+    /// </summary>
+    private async Task LoadConfigAsync()
+    {
+        string? json = await ServiceClient.GetConfigAsync();
+
+        _configLoaded = false;
+
+        if (!string.IsNullOrEmpty(json))
+        {
+            try
+            {
+                _config = JsonSerializer.Deserialize<AppLockConfig>(json, ConfigStore.JsonOptions)
+                          ?? new AppLockConfig();
+                _configLoaded = true;
+            }
+            catch
+            {
+                _config = ConfigStore.Load();
+                _configLoaded = true;
+            }
+        }
+        else
+        {
+            // 服务不可用：尝试本地读取（管理员/开发场景）。
+            // 普通权限下 ConfigStore.Load() 会因 ACL 拒绝而静默返回默认配置，
+            // 因此这里**不能**把 _configLoaded 置为 true —— 否则后续保存会用
+            // 空配置覆盖磁盘上的真实配置。
+            _config = ConfigStore.Load();
+            _configLoaded = false;
+        }
+
+        // 以代码方式同步控件状态时抑制 Changed 事件，
+        // 避免加载配置就触发「保存配置」等副作用。
+        _syncingToggles = true;
+        try
+        {
+            ProtectionToggle.IsChecked = _config.ProtectionEnabled;
+            UnlockMinutesBox.Value = _config.TempUnlockMinutes;
+            GlobalUnlockToggle.IsChecked = _config.TempUnlockGlobal;
+            MaxAttemptsBox.Value = _config.MaxFailedAttempts;
+            LockoutSecondsBox.Value = _config.LockoutSeconds;
+            PollingBox.Value = _config.PollingIntervalMs;
+            AuditToggle.IsChecked = _config.AuditLoggingEnabled;
+        }
+        finally
+        {
+            _syncingToggles = false;
+        }
+
+        RefreshTrustedParents();
+
+        PasswordStatusText.Text = _config.PasswordConfigured ? "已设置密码" : "尚未设置密码，请先设置";
+    }
+
+    /// <summary>
+    /// 保存配置：只通过 IPC 交给服务落盘（服务以 SYSTEM 运行，有写权限）。
+    /// UI 本地不再调用 ConfigStore.Save，避免普通权限下 ACL 拒绝。
+    ///
+    /// 安全前提：配置必须已成功从服务读取（_configLoaded）。
+    /// 否则 _config 只是默认值，回写会抹掉磁盘上的真实配置。
+    /// </summary>
+    private async Task<bool> PushConfigAsync()
+    {
+        if (!_configLoaded)
+        {
+            MessageBox.Show(
+                "无法连接到 AppLock 服务，配置未保存。\n\n" +
+                "请确认服务已安装并正在运行，然后点击「刷新」重新加载配置。",
+                "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+
+        try
+        {
+            // 必须用单行 JSON：管道协议按行传输，多行 JSON 会被 ReadLine 截断
+            var singleLineOptions = new JsonSerializerOptions(ConfigStore.JsonOptions)
+            {
+                WriteIndented = false
+            };
+            string json = JsonSerializer.Serialize(_config, singleLineOptions);
+            string response = await ServiceClient.UpdateConfigAsync(json);
+            return response == "SUCCESS";
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void UpdateStatus()
+    {
+        if (!_configLoaded)
+        {
+            StatusText.Text = "未连接到服务 · 请先安装并启动 AppLock 服务";
+            return;
+        }
+
+        StatusText.Text = _config.ProtectionEnabled
+            ? $"保护中 · {_config.ProtectedApps.Count(a => a.Enabled)} 个应用"
+            : "保护已暂停";
+    }
+
+    // ───────────────────────── 应用列表 ─────────────────────────
+
+    private void RefreshApps()
+    {
+        _apps.Clear();
+        foreach (var app in _config.ProtectedApps)
+        {
+            // 运行时填充图标（不持久化）
+            app.IconSource = LoadIcon(app.ExecutablePath);
+            _apps.Add(app);
+        }
+
+        EmptyAppsHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateStatus();
+    }
+
+    /// <summary>从 exe 提取图标为 WPF ImageSource。</summary>
+    private static System.Windows.Media.ImageSource? LoadIcon(string exePath)
+    {
+        try
+        {
+            using var icon = Services.IconFactory.ExtractAppIcon(exePath);
+            if (icon == null) return null;
+
+            return System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
+                icon.Handle,
+                Int32Rect.Empty,
+                System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async void AddApp_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择要保护的应用",
+            Filter = "可执行文件 (*.exe)|*.exe",
+            Multiselect = true
+        };
+
+        if (dialog.ShowDialog() != true) return;
+
+        int added = 0;
+        foreach (string path in dialog.FileNames)
+        {
+            try
+            {
+                var app = AppMetadataReader.Read(path);
+
+                // 去重：同文件名 + 同发布者视为重复
+                bool exists = _config.ProtectedApps.Any(a =>
+                    a.FileName.Equals(app.FileName, StringComparison.OrdinalIgnoreCase) &&
+                    a.Publisher == app.Publisher);
+
+                if (exists) continue;
+
+                _config.ProtectedApps.Add(app);
+                added++;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"无法读取 {Path.GetFileName(path)}：\n{ex.Message}", "AppLock",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        if (added == 0)
+        {
+            MessageBox.Show("所选应用已在保护列表中。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        RefreshApps();
+        await PushConfigAsync();
+    }
+
+    private async void RemoveApp_Click(object sender, RoutedEventArgs e)
+    {
+        if (AppsListView.SelectedItem is not ProtectedApp selected)
+        {
+            MessageBox.Show("请先在列表中选择要移除的应用。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var result = MessageBox.Show($"确定要移除「{selected.DisplayName}」的保护吗？", "AppLock",
+            MessageBoxButton.YesNo, MessageBoxImage.Question);
+
+        if (result != MessageBoxResult.Yes) return;
+
+        _config.ProtectedApps.Remove(selected);
+        RefreshApps();
+        await PushConfigAsync();
+    }
+
+    private async void RefreshApps_Click(object sender, RoutedEventArgs e)
+    {
+        await LoadConfigAsync();
+        RefreshApps();
+    }
+
+    // ───────────────────────── 设置 ─────────────────────────
+
+    private async void SaveSettings_Click(object sender, RoutedEventArgs e)
+    {
+        _config.TempUnlockMinutes = (int)(UnlockMinutesBox.Value ?? 10);
+        _config.TempUnlockGlobal = GlobalUnlockToggle.IsChecked == true;
+        _config.MaxFailedAttempts = (int)(MaxAttemptsBox.Value ?? 5);
+        _config.LockoutSeconds = (int)(LockoutSecondsBox.Value ?? 60);
+        _config.PollingIntervalMs = (int)(PollingBox.Value ?? 300);
+        _config.AuditLoggingEnabled = AuditToggle.IsChecked == true;
+
+        bool pushed = await PushConfigAsync();
+        MessageBox.Show(pushed ? "设置已保存并生效。" : "保存失败：服务未响应（请确认服务正在运行）。",
+            "AppLock", MessageBoxButton.OK,
+            pushed ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    }
+
+    // ───────────────────────── 受信任父进程 ─────────────────────────
+
+    private void RefreshTrustedParents()
+    {
+        TrustedParentsList.ItemsSource = null;
+        TrustedParentsList.ItemsSource = _config.TrustedParents;
+    }
+
+    private async void AddTrustedParent_Click(object sender, RoutedEventArgs e)
+    {
+        string value = TrustedParentInput.Text?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(value)) return;
+
+        // 危险值二次确认
+        if (value == "*")
+        {
+            var confirm = MessageBox.Show(
+                "填写 * 会放行所有父进程启动的受保护应用，等同于关闭全部保护。\n\n确定要添加吗？",
+                "AppLock · 风险确认",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+
+            if (confirm != MessageBoxResult.Yes) return;
+        }
+
+        if (_config.TrustedParents.Any(p => p.Equals(value, StringComparison.OrdinalIgnoreCase)))
+        {
+            MessageBox.Show("该条目已存在。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        _config.TrustedParents.Add(value);
+        TrustedParentInput.Text = string.Empty;
+        RefreshTrustedParents();
+
+        bool pushed = await PushConfigAsync();
+        if (!pushed)
+            MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    private async void RemoveTrustedParent_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: string value }) return;
+
+        _config.TrustedParents.RemoveAll(p => p.Equals(value, StringComparison.OrdinalIgnoreCase));
+        RefreshTrustedParents();
+
+        bool pushed = await PushConfigAsync();
+        if (!pushed)
+            MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    private async void ProtectionToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _syncingToggles) return;
+
+        _config.ProtectionEnabled = ProtectionToggle.IsChecked == true;
+        UpdateStatus();
+        await PushConfigAsync();
+    }
+
+    private async void ChangePassword_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new ChangePasswordWindow(_config.PasswordConfigured);
+        if (dialog.ShowDialog() != true) return;
+
+        // 密码走专用 IPC 命令；旧密码由服务端验证（UI 拿不到哈希）
+        string hash = PasswordHasher.Hash(dialog.NewPassword);
+        string response = await ServiceClient.SetPasswordAsync(hash, dialog.OldPassword);
+
+        if (response == IpcResponses.Success)
+        {
+            _config.PasswordConfigured = true;
+            PasswordStatusText.Text = "已设置密码";
+            MessageBox.Show("密码已更新。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else if (response == IpcResponses.Invalid)
+        {
+            MessageBox.Show("当前密码不正确。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    // ───────────────────────── 日志 ─────────────────────────
+
+    private async Task RefreshLogsAsync()
+    {
+        _logs.Clear();
+
+        // UI 是普通权限，直接读 ProgramData\AppLock\audit.log 会被 ACL 拒绝，
+        // 必须通过 IPC 由服务（SYSTEM）代读。
+        string? json = await ServiceClient.GetLogsAsync(300);
+
+        if (!string.IsNullOrEmpty(json))
+        {
+            try
+            {
+                var entries = JsonSerializer.Deserialize<List<AuditEntry>>(json, ConfigStore.JsonOptions);
+                if (entries != null)
+                {
+                    foreach (var entry in entries)
+                    {
+                        _logs.Add(new LogRow
+                        {
+                            TimestampText = entry.Timestamp.ToString("MM-dd HH:mm:ss"),
+                            Event = entry.Event,
+                            Detail = $"[{entry.AppKey}] {entry.Detail}"
+                        });
+                    }
+                }
+            }
+            catch
+            {
+                // 解析失败时保持空列表
+            }
+        }
+
+        // 注意：AuditLog.LastError / FailureCount 是**服务进程**内的静态状态，
+        // UI 进程从不写审计日志，因此这里读到的恒为 null / 0。
+        // 日志写入失败的可观测性由服务端负责（降级写 Windows 事件日志），
+        // UI 侧不再展示这个永远为空的警告。
+        AuditErrorText.Visibility = Visibility.Collapsed;
+    }
+
+    private async void RefreshLogs_Click(object sender, RoutedEventArgs e) => await RefreshLogsAsync();
+
+    private void OpenLogFile_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            // UI 是普通权限，ProgramData\AppLock 目录 ACL 仅允许 SYSTEM + Administrators，
+            // 直接打开会抛 UnauthorizedAccessException。先探测可读性再给出明确提示。
+            if (!File.Exists(AuditLog.LogPath))
+            {
+                MessageBox.Show("暂无日志文件。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            try
+            {
+                using var probe = File.OpenRead(AuditLog.LogPath);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                MessageBox.Show(
+                    "当前权限无法直接打开日志文件（位于 ProgramData，仅管理员可读）。\n\n" +
+                    "请使用「审计日志」页查看内容，或以管理员身份运行本程序。",
+                    "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            Process.Start(new ProcessStartInfo(AuditLog.LogPath) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"无法打开日志：{ex.Message}", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    // ───────────────────────── 导航 ─────────────────────────
+
+    private void ShowPage(FrameworkElement page)
+    {
+        AppsPage.Visibility = Visibility.Collapsed;
+        SecurityPage.Visibility = Visibility.Collapsed;
+        SystemPage.Visibility = Visibility.Collapsed;
+        LogsPage.Visibility = Visibility.Collapsed;
+        AboutPage.Visibility = Visibility.Collapsed;
+
+        page.Visibility = Visibility.Visible;
+
+        SetNavAppearance(NavAppsButton, page == AppsPage);
+        SetNavAppearance(NavSecurityButton, page == SecurityPage);
+        SetNavAppearance(NavSystemButton, page == SystemPage);
+        SetNavAppearance(NavLogsButton, page == LogsPage);
+        SetNavAppearance(NavAboutButton, page == AboutPage);
+    }
+
+    private static void SetNavAppearance(Wpf.Ui.Controls.Button button, bool active)
+    {
+        button.Appearance = active
+            ? Wpf.Ui.Controls.ControlAppearance.Primary
+            : Wpf.Ui.Controls.ControlAppearance.Transparent;
+    }
+
+    private void NavApps_Click(object sender, RoutedEventArgs e) => ShowPage(AppsPage);
+    private void NavSecurity_Click(object sender, RoutedEventArgs e) => ShowPage(SecurityPage);
+    private void NavSystem_Click(object sender, RoutedEventArgs e) { RefreshSystemStatus(); ShowPage(SystemPage); }
+    private async void NavLogs_Click(object sender, RoutedEventArgs e) { await RefreshLogsAsync(); ShowPage(LogsPage); }
+    private void NavAbout_Click(object sender, RoutedEventArgs e) => ShowPage(AboutPage);
+
+    // ───────────────────────── 系统集成 ─────────────────────────
+
+    private void RefreshSystemStatus()
+    {
+        bool installed = ServiceInstaller.IsInstalled();
+        bool running = ServiceInstaller.IsRunning();
+
+        ServiceStatusText.Text = installed
+            ? (running ? "服务状态：已安装并运行中" : "服务状态：已安装，但未运行")
+            : "服务状态：未安装";
+
+        // 以代码方式同步 Toggle 状态时必须抑制 Changed 事件，
+        // 否则每次进入本页都会重新执行 IFEO 注册 / 弹出安全桌面风险确认框。
+        _syncingToggles = true;
+        try
+        {
+            StartupToggle.IsChecked = StartupManager.IsEnabled();
+            IfeoToggle.IsChecked = _config.IfeoEnabled;
+            SecureDesktopToggle.IsChecked = _config.UseSecureDesktop;
+        }
+        finally
+        {
+            _syncingToggles = false;
+        }
+
+        UninstallPasswordStatusText.Text = _config.UninstallPasswordConfigured
+            ? "已设置卸载密码"
+            : "未设置（卸载无需密码）";
+    }
+
+    private void InstallService_Click(object sender, RoutedEventArgs e)
+    {
+        string serviceExe = Path.Combine(AppContext.BaseDirectory, "AppLock.Service.exe");
+        if (!File.Exists(serviceExe))
+        {
+            MessageBox.Show($"找不到服务程序：\n{serviceExe}\n\n请先编译 Service 项目，或将两个程序放在同一目录。",
+                "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var (ok, message) = ServiceInstaller.Install(serviceExe);
+        MessageBox.Show(message, "AppLock", MessageBoxButton.OK,
+            ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        RefreshSystemStatus();
+    }
+
+    private async void UninstallService_Click(object sender, RoutedEventArgs e)
+    {
+        // 卸载密码由服务端校验（UI 无权限直接 sc delete）
+        string password = string.Empty;
+
+        if (_config.UninstallPasswordConfigured)
+        {
+            var verify = new Views.VerifyPasswordWindow("请输入卸载密码");
+            if (verify.ShowDialog() != true) return;
+            password = verify.Password;
+        }
+
+        var confirm = MessageBox.Show("确定要卸载 AppLock 服务吗？卸载后将不再保护任何应用。",
+            "AppLock", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        string response = await ServiceClient.UninstallServiceAsync(password);
+
+        if (response == IpcResponses.Success)
+        {
+            MessageBox.Show("服务已卸载。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else if (response == IpcResponses.Invalid)
+        {
+            MessageBox.Show("卸载密码不正确。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            MessageBox.Show("卸载失败：服务未响应或权限不足。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
+        RefreshSystemStatus();
+    }
+
+    private void StartService_Click(object sender, RoutedEventArgs e)
+    {
+        var (ok, message) = ServiceInstaller.Start();
+        MessageBox.Show(message, "AppLock", MessageBoxButton.OK,
+            ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        RefreshSystemStatus();
+    }
+
+    private void StopService_Click(object sender, RoutedEventArgs e)
+    {
+        var (ok, message) = ServiceInstaller.Stop();
+        MessageBox.Show(message, "AppLock", MessageBoxButton.OK,
+            ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        RefreshSystemStatus();
+    }
+
+    private void StartupToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _syncingToggles) return;
+
+        bool enable = StartupToggle.IsChecked == true;
+        string exePath = Path.Combine(AppContext.BaseDirectory, "AppLock.UI.exe");
+
+        bool ok = enable ? StartupManager.Enable(exePath) : StartupManager.Disable();
+        if (!ok)
+        {
+            MessageBox.Show("设置开机自启失败。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+            StartupToggle.IsChecked = !enable;
+        }
+    }
+
+    private async void IfeoToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _syncingToggles) return;
+
+        bool enable = IfeoToggle.IsChecked == true;
+
+        // IFEO 需写 HKLM，UI 无权限，必须由服务（SYSTEM）执行
+        string response = await ServiceClient.SetIfeoAsync(enable);
+
+        if (response == IpcResponses.Success)
+        {
+            _config.IfeoEnabled = enable;
+            MessageBox.Show(
+                enable
+                    ? $"已为 {_config.ProtectedApps.Count} 个应用注册 IFEO 预启动拦截。"
+                    : "已取消所有 IFEO 注册。",
+                "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else
+        {
+            // 失败时回滚开关状态，不落盘
+            IfeoToggle.IsChecked = !enable;
+            MessageBox.Show(
+                "IFEO 操作失败。\n\n可能原因：\n" +
+                "· 服务未以 SYSTEM 权限运行\n" +
+                "· 找不到 AppLock.Launcher.exe\n" +
+                "· 注册表访问被拒绝",
+                "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async void SetUninstallPassword_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Views.ChangePasswordWindow(_config.UninstallPasswordConfigured);
+        if (dialog.ShowDialog() != true) return;
+
+        // 卸载密码走专用 IPC 命令；旧密码由服务端验证
+        string hash = PasswordHasher.Hash(dialog.NewPassword);
+        string response = await ServiceClient.SetUninstallPasswordAsync(hash, dialog.OldPassword);
+
+        if (response == IpcResponses.Success)
+        {
+            // 只更新标志位，绝不写入假哈希。
+            // 若写 "(set)" 之类的占位值，后续 PushConfigAsync 会把它推给服务，
+            // 服务端 UninstallPasswordHash 被污染，卸载密码校验将永久失败。
+            _config.UninstallPasswordConfigured = true;
+            RefreshSystemStatus();
+            MessageBox.Show("卸载密码已设置。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else if (response == IpcResponses.Invalid)
+        {
+            MessageBox.Show("当前卸载密码不正确。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async void SecureDesktopToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _syncingToggles) return;
+
+        bool enable = SecureDesktopToggle.IsChecked == true;
+
+        // 开启时二次确认，避免误触导致黑屏风险
+        if (enable)
+        {
+            var confirm = MessageBox.Show(
+                "安全桌面会接管整个屏幕，在远程桌面、多显示器或部分显卡驱动下可能异常，\n" +
+                "极端情况会导致黑屏（可按 Ctrl+Alt+Del 再按 Esc 恢复）。\n\n" +
+                "普通全屏遮罩已能防住绝大多数场景，确定要开启吗？",
+                "AppLock · 风险确认",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+
+            if (confirm != MessageBoxResult.Yes)
+            {
+                SecureDesktopToggle.IsChecked = false;
+                return;
+            }
+        }
+
+        _config.UseSecureDesktop = enable;
+        await PushConfigAsync();
+    }
+}
+
+/// <summary>日志列表行。</summary>
+public sealed class LogRow
+{
+    public string TimestampText { get; set; } = string.Empty;
+    public string Event { get; set; } = string.Empty;
+    public string Detail { get; set; } = string.Empty;
+}

@@ -1,0 +1,126 @@
+using System.Diagnostics;
+using System.ServiceProcess;
+
+namespace AppLock.Core.SystemIntegration;
+
+/// <summary>
+/// Windows 服务安装/卸载/控制。所有操作需要管理员权限。
+/// </summary>
+public static class ServiceInstaller
+{
+    public const string ServiceName = "AppLock";
+    private const string DisplayName = "AppLock 应用锁服务";
+    private const string Description = "为指定应用程序提供密码保护，拦截未授权的启动请求。";
+
+    /// <summary>服务是否已安装。</summary>
+    public static bool IsInstalled()
+    {
+        try
+        {
+            return ServiceController.GetServices()
+                .Any(s => s.ServiceName.Equals(ServiceName, StringComparison.OrdinalIgnoreCase));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>服务是否正在运行。</summary>
+    public static bool IsRunning()
+    {
+        try
+        {
+            using var controller = new ServiceController(ServiceName);
+            return controller.Status == ServiceControllerStatus.Running;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>安装服务。返回 (成功, 消息)。</summary>
+    public static (bool Success, string Message) Install(string serviceExePath)
+    {
+        if (!File.Exists(serviceExePath))
+            return (false, $"找不到服务程序：{serviceExePath}");
+
+        if (IsInstalled())
+            return (false, "服务已安装。请先卸载再重新安装。");
+
+        var (ok, output) = RunSc($"create {ServiceName} binPath= \"{serviceExePath}\" start= auto");
+        if (!ok) return (false, $"创建服务失败：{output}");
+
+        RunSc($"description {ServiceName} \"{Description}\"");
+
+        // 崩溃自动重启：5s / 10s / 30s
+        RunSc($"failure {ServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000");
+
+        // 禁止普通用户停止/删除服务
+        RunSc($"sdset {ServiceName} \"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)\"");
+
+        var (startOk, startOutput) = RunSc($"start {ServiceName}");
+        if (!startOk) return (false, $"服务已安装但启动失败：{startOutput}");
+
+        return (true, "服务安装并启动成功。");
+    }
+
+    /// <summary>卸载服务。返回 (成功, 消息)。</summary>
+    public static (bool Success, string Message) Uninstall()
+    {
+        if (!IsInstalled())
+            return (false, "服务未安装。");
+
+        RunSc($"stop {ServiceName}");
+        Thread.Sleep(1500);
+
+        var (ok, output) = RunSc($"delete {ServiceName}");
+        return ok ? (true, "服务已卸载。") : (false, $"卸载失败：{output}");
+    }
+
+    /// <summary>启动服务。</summary>
+    public static (bool Success, string Message) Start()
+    {
+        if (!IsInstalled()) return (false, "服务未安装。");
+        var (ok, output) = RunSc($"start {ServiceName}");
+        return ok ? (true, "服务已启动。") : (false, output);
+    }
+
+    /// <summary>停止服务。</summary>
+    public static (bool Success, string Message) Stop()
+    {
+        if (!IsInstalled()) return (false, "服务未安装。");
+        var (ok, output) = RunSc($"stop {ServiceName}");
+        return ok ? (true, "服务已停止。") : (false, output);
+    }
+
+    private static (bool Success, string Output) RunSc(string arguments)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "sc.exe",
+                Arguments = arguments,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            using var process = Process.Start(psi);
+            if (process == null) return (false, "无法启动 sc.exe");
+
+            string stdout = process.StandardOutput.ReadToEnd();
+            string stderr = process.StandardError.ReadToEnd();
+            process.WaitForExit(15000);
+
+            return (process.ExitCode == 0, string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+}

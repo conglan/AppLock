@@ -1,0 +1,38 @@
+namespace AppLock.Core.Models;
+
+/// <summary>
+/// 一个受保护的应用条目。匹配时按 哈希 / 发布者 / 原始文件名 三重校验。
+/// </summary>
+public sealed class ProtectedApp
+{
+    /// <summary>稳定唯一标识（GUID，无连字符）。</summary>
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
+    /// <summary>界面显示名称，默认取文件版本信息中的产品名。</summary>
+    public string DisplayName { get; set; } = string.Empty;
+
+    /// <summary>添加时的完整路径（仅作参考，匹配不依赖它）。</summary>
+    public string ExecutablePath { get; set; } = string.Empty;
+
+    /// <summary>可执行文件名，如 WeChat.exe。</summary>
+    public string FileName { get; set; } = string.Empty;
+
+    /// <summary>SHA-256 文件哈希（大写十六进制）。</summary>
+    public string? Sha256 { get; set; }
+
+    /// <summary>Authenticode 签名主体，如 Tencent Technology。</summary>
+    public string? Publisher { get; set; }
+
+    /// <summary>版本信息中的原始文件名，改名后仍可识别。</summary>
+    public string? OriginalFileName { get; set; }
+
+    /// <summary>是否启用保护。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>添加时间。</summary>
+    public DateTimeOffset AddedAt { get; set; } = DateTimeOffset.Now;
+
+    /// <summary>界面显示用的图标（不持久化，运行时由 UI 层填充）。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public object? IconSource { get; set; }
+}

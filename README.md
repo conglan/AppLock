@@ -1,0 +1,136 @@
+# AppLock · Windows 应用锁
+
+为指定应用程序增加独立的二次认证：打开受保护应用时需输入"应用锁密码"，验证通过才放行。
+
+## 文档
+
+- [项目计划（PLAN.md）](docs/PLAN.md) — 需求、架构、技术要点、里程碑、安全边界
+- [安全改造记录（SECURITY.md）](docs/SECURITY.md) — 相对参考项目的安全加固说明
+
+## 技术栈
+
+C# / .NET 8 · WPF + WPF-UI（Fluent / Mica）· Windows 服务（SYSTEM）· 命名管道 IPC · Argon2id
+
+## 项目结构
+
+```
+AppLock/
+├─ AppLock.slnx
+├─ .gitignore
+├─ docs/
+│  ├─ PLAN.md              # 项目计划（含实现与设计差异说明）
+│  └─ SECURITY.md          # 安全改造记录
+├─ src/
+│  ├─ AppLock.Core/        # 共享库：配置、密码、IPC 协议、元数据匹配、日志
+│  ├─ AppLock.Service/     # Windows 服务：进程监控、IPC 服务端、失败锁定
+│  ├─ AppLock.UI/          # WPF：设置界面、密码提示框
+│  └─ AppLock.Launcher/    # IFEO 预启动入口（可选）
+├─ tests/
+│  ├─ AppLock.SelfTest/        # 核心逻辑自测（41 项断言）
+│  ├─ AppLock.IpcTest/         # IPC 配置读写验证
+│  ├─ AppLock.DesktopProbe/    # 安全桌面 API 探测
+│  └─ AppLock.SecureDesktopTest/ # 安全桌面完整流程
+├─ scripts/
+│  ├─ dev-run.ps1          # 开发调试启动（含 APPLOCK_DEV_MODE）
+│  ├─ dev-stop.ps1         # 停止调试进程
+│  ├─ intercept-test.ps1   # 端到端拦截测试
+│  ├─ e2e-test.ps1         # 环境检查
+│  └─ clean-git-cache.ps1  # 清理 Git 索引中的 bin/obj
+└─ installer/              # Inno Setup 安装脚本
+```
+
+## 快速开始
+
+```powershell
+# 编译
+dotnet build
+
+# 运行 UI（调试模式，服务需另行启动）
+dotnet run --project src/AppLock.UI
+
+# 以控制台方式运行服务（调试）
+dotnet run --project src/AppLock.Service
+```
+
+### 安装为 Windows 服务（需管理员）
+
+```powershell
+sc.exe create AppLock binPath= "C:\Program Files\AppLock\AppLock.Service.exe" start= auto
+sc.exe description AppLock "为指定应用提供密码保护"
+sc.exe failure AppLock reset= 86400 actions= restart/5000/restart/10000/restart/30000
+sc.exe start AppLock
+```
+
+## 当前状态
+
+### 全部功能已完成
+
+| 模块 | 功能 |
+|---|---|
+| **拦截** | 进程轮询、SHA-256 哈希匹配、元数据匹配、父进程白名单、进程树终止 |
+| **密码** | Argon2id（64MB/3轮/4并行）、随机盐、固定时间比较、失败锁定指数退避 |
+| **IPC** | 客户端 exe 路径校验、管道 ACL、密码 Base64 传输 |
+| **配置** | HMAC-SHA256 签名、DPAPI 内容加密、目录 ACL、篡改检测 |
+| **会话** | Win+L 自动清空缓存、临时解锁（全局/单应用） |
+| **UI** | 五页设置界面、全屏遮罩密码框、真实应用图标、托盘常驻、首次强制设密 |
+| **系统集成** | 服务安装/卸载、开机自启、IFEO 自动注册、卸载密码 |
+| **增强** | 多显示器适配、自定义托盘图标、安全桌面隔离（默认关闭，需手动开启） |
+| **交付** | Inno Setup 安装包脚本、一键发布脚本 |
+| **测试** | 41 项自测断言，全部通过 |
+
+### 验证结果
+
+```
+编译：5 个项目，0 错误 0 警告
+自测：41 项断言全部通过
+端到端：notepad.exe 实测被拦截并终止，审计日志记录 BLOCKED
+安全桌面：实测可用（CreateDesktop + 原生 STA 线程 + 真实密码框）
+运行：UI 实测可启动，配置加密与签名已验证
+```
+
+### 未实现（超出用户态能力）
+
+- 代码签名（需 EV 证书）
+- TOTP 双因素（需求未提出）
+- 防管理员绕过（用户态方案无法做到）
+
+> 详细完成度见 [PLAN.md 第 7 节](docs/PLAN.md#7-里程碑计划)。
+
+## 打包发布
+
+```powershell
+# 1. 生成发布文件
+.\installer\publish.ps1
+
+# 2. 用 Inno Setup 编译安装包
+iscc installer\AppLock.iss
+```
+
+## 测试
+
+```powershell
+# 核心逻辑自测（41 项断言）
+dotnet run --project tests/AppLock.SelfTest
+
+# 端到端拦截测试（需管理员权限）
+.\scripts\intercept-test.ps1
+
+# 安全桌面 API 探测
+dotnet run --project tests/AppLock.DesktopProbe
+
+# 安全桌面完整流程（真实显示密码框）
+dotnet run --project tests/AppLock.SecureDesktopTest
+
+# 环境检查
+.\scripts\e2e-test.ps1
+```
+
+## 安全边界
+
+本工具防护"懂技术但**非管理员**"的用户。持有本地管理员权限者可绕过任何用户态方案。
+建议配套：日常账户降权 + 独立管理员账户 + BitLocker。
+
+## 致谢
+
+架构参考 [osmanonurkoc/SecureAppLocker](https://github.com/osmanonurkoc/SecureAppLocker)（MIT License），
+密码学、IPC 鉴权、失败锁定等安全层已重写。

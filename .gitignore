@@ -1,0 +1,41 @@
+# ───────── 构建输出 ─────────
+bin/
+obj/
+publish/
+installer/output/
+
+# ───────── Visual Studio / Rider ─────────
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# ───────── 测试与覆盖率 ─────────
+TestResults/
+*.trx
+*.coverage
+coverage*.json
+coverage*.xml
+
+# ───────── 参考项目（第三方源码，不纳入版本控制） ─────────
+reference/
+
+# ───────── 临时文件 ─────────
+*.tmp
+*.log
+*.bak
+*.orig
+*.rej
+~$*
+
+# ───────── 系统文件 ─────────
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ───────── 本地配置（含敏感信息） ─────────
+appsettings.Local.json
+*.local.json

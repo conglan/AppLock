@@ -1,0 +1,1191 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text.Json;
+using AppLock.Core.Apps;
+using AppLock.Core.Config;
+using AppLock.Core.Ipc;
+using AppLock.Core.Logging;
+using AppLock.Core.Models;
+using AppLock.Core.Security;
+using AppLock.Core.SystemIntegration;
+using AppLock.Service.Native;
+using AppLock.Service.Security;
+
+namespace AppLock.Service;
+
+/// <summary>
+/// 应用锁核心服务。运行于 SYSTEM 会话，负责：
+/// 1. 轮询进程，命中保护规则则终止并通知 UI 弹密码框
+/// 2. 校验 UI 提交的密码（Argon2id + 失败锁定）
+/// 3. 维护临时解锁缓存（会话锁定即清空）
+/// 4. 通过命名管道接收配置更新（校验客户端身份）
+/// </summary>
+public sealed class LockerWorker : BackgroundService
+{
+    private readonly ILogger<LockerWorker> _logger;
+
+    // 临时解锁缓存：appKey -> 过期时间
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _unlockCache = new(StringComparer.OrdinalIgnoreCase);
+
+    // 已放行的 PID（含子进程继承）
+    private readonly ConcurrentDictionary<int, string> _approvedPids = new();
+
+    // 已检查过的 PID（避免重复扫描）
+    private readonly ConcurrentDictionary<int, byte> _scannedPids = new();
+
+    // 正在等待密码输入的 appKey -> 提示过期时间
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _activePrompts = new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly object _promptLock = new();
+
+    // 失败锁定策略。配置变更时重建（见 ReloadConfig）
+    private volatile AttemptThrottle _throttle = new();
+
+    private volatile AppLockConfig _config = new();
+    private FileSystemWatcher? _configWatcher;
+
+    public LockerWorker(ILogger<LockerWorker> logger) => _logger = logger;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        _logger.LogInformation("AppLock 服务启动。");
+
+        ConfigStore.EnforceAcls();
+        ReloadConfig();
+        SetupConfigWatcher();
+
+        _ = Task.Run(() => WatchSessionLockAsync(stoppingToken), stoppingToken);
+        _ = Task.Run(() => WatchProcessesAsync(stoppingToken), stoppingToken);
+        _ = Task.Run(() => RunCommandPipeAsync(stoppingToken), stoppingToken);
+        _ = Task.Run(() => RunConfigPipeAsync(stoppingToken), stoppingToken);
+
+        try { await Task.Delay(Timeout.Infinite, stoppingToken); }
+        catch (OperationCanceledException) { }
+    }
+
+    public override Task StopAsync(CancellationToken cancellationToken)
+    {
+        _configWatcher?.Dispose();
+        _logger.LogInformation("AppLock 服务已停止。");
+        return base.StopAsync(cancellationToken);
+    }
+
+    // ───────────────────────── 配置 ─────────────────────────
+
+    private void ReloadConfig()
+    {
+        try
+        {
+            var loaded = ConfigStore.Load();
+            _config = loaded;
+
+            // 按配置重建失败锁定策略（阈值/冷却时长可能已变更）。
+            // 注意：重建会丢失当前失败计数。为避免「改配置即清零计数」被用来
+            // 绕过失败锁定，仅在阈值/冷却参数真正变化时才重建；
+            // 参数未变则保留原实例（连同其失败计数与冷却状态）。
+            var current = _throttle;
+            if (current.MaxAttempts != loaded.MaxFailedAttempts ||
+                current.BaseLockoutSeconds != loaded.LockoutSeconds)
+            {
+                _throttle = new AttemptThrottle(loaded.MaxFailedAttempts, loaded.LockoutSeconds);
+            }
+
+            _logger.LogInformation(
+                "配置已加载：保护 {Count} 个应用，总开关 {Enabled}，失败阈值 {Max} 次 / 冷却 {Lockout}s。",
+                loaded.ProtectedApps.Count, loaded.ProtectionEnabled,
+                loaded.MaxFailedAttempts, loaded.LockoutSeconds);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "配置加载失败，使用默认配置。");
+            _config = new AppLockConfig();
+        }
+    }
+
+    private void SetupConfigWatcher()
+    {
+        try
+        {
+            Directory.CreateDirectory(ConfigStore.DataDirectory);
+            _configWatcher = new FileSystemWatcher(ConfigStore.DataDirectory, "config.json")
+            {
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+                EnableRaisingEvents = true
+            };
+
+            void OnChanged(object s, FileSystemEventArgs e)
+            {
+                Thread.Sleep(300);
+                ReloadConfig();
+                ClearAllCaches();
+            }
+
+            _configWatcher.Changed += OnChanged;
+            _configWatcher.Created += OnChanged;
+            _configWatcher.Renamed += (s, e) => OnChanged(s, e);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "配置监视器启动失败。");
+        }
+    }
+
+    private void ClearAllCaches()
+    {
+        _unlockCache.Clear();
+        _approvedPids.Clear();
+        _scannedPids.Clear();
+        _activePrompts.Clear();
+    }
+
+    // ───────────────────────── 会话锁定监听 ─────────────────────────
+
+    private async Task WatchSessionLockAsync(CancellationToken token)
+    {
+        bool wasLocked = false;
+
+        while (!token.IsCancellationRequested)
+        {
+            bool isLocked = SessionLockDetector.IsSessionLocked();
+
+            if (isLocked && !wasLocked)
+            {
+                _logger.LogInformation("检测到 Windows 会话锁定，清空所有解锁缓存。");
+                ClearAllCaches();
+
+                // 注意：这里**不能**调用 _throttle.RecordSuccess()。
+                // 会话锁定是用户可主动触发的操作（Win+L），若在此清零失败计数，
+                // 攻击者每试 4 次密码就按一次 Win+L 即可无限次尝试，失败锁定形同虚设。
+                // 失败计数只在密码验证成功时清零（见 HandleUnlockAsync）。
+
+                if (_config.AuditLoggingEnabled)
+                    AuditLog.Write("SESSION_LOCK", "-", "会话锁定，缓存已清空");
+            }
+
+            wasLocked = isLocked;
+            try { await Task.Delay(1000, token); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    // ───────────────────────── 进程监控 ─────────────────────────
+
+    private async Task WatchProcessesAsync(CancellationToken token)
+    {
+        _logger.LogInformation("进程监控已启动。");
+
+        while (!token.IsCancellationRequested)
+        {
+            var config = _config;
+            var currentPids = new HashSet<int>();
+
+            if (config.ProtectionEnabled && config.ProtectedApps.Count > 0)
+            {
+                var activeRules = config.ProtectedApps.Where(a => a.Enabled).ToList();
+                Process[] processes;
+                try { processes = Process.GetProcesses(); }
+                catch { processes = Array.Empty<Process>(); }
+
+                foreach (var p in processes)
+                {
+                    try
+                    {
+                        currentPids.Add(p.Id);
+
+                        if (_scannedPids.ContainsKey(p.Id) || _approvedPids.ContainsKey(p.Id))
+                            continue;
+
+                        // Session 0 为系统服务，跳过
+                        if (p.SessionId == 0)
+                        {
+                            _scannedPids.TryAdd(p.Id, 0);
+                            continue;
+                        }
+
+                        string? filePath = TryGetMainModulePath(p);
+                        string procName = p.ProcessName;
+
+                        // 父进程免疫继承（p.Handle 可能抛异常，需单独保护）
+                        int parentId = -1;
+                        try { parentId = NativeProcess.GetParentProcessId(p.Handle); }
+                        catch { }
+
+                        // 已放行进程的子进程自动放行
+                        if (parentId > 0 && _approvedPids.TryGetValue(parentId, out string? parentKey))
+                        {
+                            _approvedPids.TryAdd(p.Id, parentKey);
+                            _scannedPids.TryAdd(p.Id, 0);
+                            continue;
+                        }
+
+                        // 受信任父进程白名单（支持 * 通配）。
+                        // 注意：必须在规则匹配之前判断，且命中后写入 _approvedPids，
+                        // 这样其子进程也能继承放行（例如 svchost 启动的宿主进程再拉起子进程）。
+                        if (parentId > 0 && IsTrustedParent(parentId, config))
+                        {
+                            _approvedPids.TryAdd(p.Id, "TRUSTED_PARENT");
+                            _scannedPids.TryAdd(p.Id, 0);
+                            continue;
+                        }
+
+                        var matched = activeRules.FirstOrDefault(r => AppMetadataReader.Matches(r, procName, filePath));
+                        if (matched == null)
+                        {
+                            _scannedPids.TryAdd(p.Id, 0);
+                            continue;
+                        }
+
+                        _logger.LogInformation("命中保护规则：{Proc}（PID {Pid}）→ {Rule}", procName, p.Id, matched.DisplayName);
+                        _scannedPids.TryAdd(p.Id, 0);
+                        HandleMatchedProcess(p, matched, filePath);
+                    }
+                    catch
+                    {
+                        // 单个进程访问失败不影响整体
+                    }
+                    finally
+                    {
+                        p.Dispose();
+                    }
+                }
+            }
+
+            // 清理已退出进程的缓存
+            foreach (int pid in _scannedPids.Keys.ToList())
+                if (!currentPids.Contains(pid)) _scannedPids.TryRemove(pid, out _);
+
+            foreach (int pid in _approvedPids.Keys.ToList())
+                if (!currentPids.Contains(pid)) _approvedPids.TryRemove(pid, out _);
+
+            int delay = Math.Clamp(config.PollingIntervalMs, 50, 5000);
+            try { await Task.Delay(delay, token); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private static string? TryGetMainModulePath(Process p)
+    {
+        try { return p.MainModule?.FileName; }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// 判断父进程是否在受信任白名单中（支持 * 通配）。
+    ///
+    /// 注意：这里**不能**把 explorer 列为默认可信。
+    /// 用户双击图标启动应用时，父进程就是 explorer，
+    /// 若放行 explorer 则所有手动启动的应用都不会被拦截。
+    ///
+    /// 只放行真正的系统服务宿主进程（它们启动的应用通常是系统行为）。
+    /// </summary>
+    private static bool IsTrustedParent(int parentId, AppLockConfig config)
+    {
+        string parentName;
+        try
+        {
+            using var parent = Process.GetProcessById(parentId);
+            parentName = parent.ProcessName;
+        }
+        catch
+        {
+            return false;
+        }
+
+        // 仅系统服务宿主默认放行（不含 explorer / userinit / winlogon）
+        string lower = parentName.ToLowerInvariant();
+        if (lower is "svchost" or "services" or "taskhostw")
+            return true;
+
+        // 用户配置的白名单
+        foreach (string pattern in config.TrustedParents)
+        {
+            if (WildcardMatch(pattern, parentName))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>通配符匹配（* 匹配任意字符），忽略大小写。</summary>
+    private static bool WildcardMatch(string pattern, string target)
+    {
+        if (string.IsNullOrWhiteSpace(pattern) || string.IsNullOrWhiteSpace(target))
+            return false;
+
+        if (!pattern.Contains('*'))
+            return target.Equals(pattern, StringComparison.OrdinalIgnoreCase);
+
+        try
+        {
+            string regex = "^" + System.Text.RegularExpressions.Regex.Escape(pattern).Replace("\\*", ".*") + "$";
+
+            // 必须设置 MatchTimeout：恶意模式（如 *a*a*a*a*b）会导致灾难性回溯，
+            // 拖住服务线程。100ms 足够正常匹配，超时视为不匹配。
+            return System.Text.RegularExpressions.Regex.IsMatch(
+                target, regex,
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+                TimeSpan.FromMilliseconds(100));
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void HandleMatchedProcess(Process p, ProtectedApp rule, string? filePath)
+    {
+        string appKey = Path.GetFileNameWithoutExtension(rule.FileName).ToLowerInvariant();
+
+        // 取配置快照，避免热重载过程中读到不一致状态
+        var config = _config;
+
+        // 已临时解锁
+        if (_unlockCache.TryGetValue(appKey, out var expiry) && DateTimeOffset.UtcNow < expiry)
+        {
+            _approvedPids.TryAdd(p.Id, appKey);
+            return;
+        }
+
+        // 全局解锁
+        if (config.TempUnlockGlobal &&
+            _unlockCache.TryGetValue("*", out var globalExpiry) &&
+            DateTimeOffset.UtcNow < globalExpiry)
+        {
+            _approvedPids.TryAdd(p.Id, appKey);
+            return;
+        }
+
+        // 已有提示在等待输入 → 直接杀掉，避免重复弹窗
+        lock (_promptLock)
+        {
+            if (_activePrompts.TryGetValue(appKey, out var promptExpiry))
+            {
+                if (DateTimeOffset.UtcNow < promptExpiry)
+                {
+                    TryKill(p, appKey, "重复启动，已有密码框等待输入");
+                    return;
+                }
+                _activePrompts.TryRemove(appKey, out _);
+            }
+        }
+
+        string targetPath = filePath ?? p.ProcessName;
+        TryKill(p, appKey, $"命中保护规则：{rule.DisplayName}");
+
+        if (config.AuditLoggingEnabled)
+            AuditLog.Write("BLOCKED", appKey, $"路径：{targetPath}");
+
+        TriggerPasswordPrompt(appKey, targetPath);
+    }
+
+    private void TryKill(Process p, string appKey, string reason)
+    {
+        try
+        {
+            if (!p.HasExited)
+            {
+                p.Kill(entireProcessTree: true);
+                _logger.LogInformation("已终止 {App}（PID {Pid}）：{Reason}", appKey, p.Id, reason);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("终止进程 {Pid} 失败：{Message}", p.Id, ex.Message);
+        }
+    }
+
+    private void TriggerPasswordPrompt(string appKey, string targetPath)
+    {
+        lock (_promptLock)
+        {
+            _activePrompts[appKey] = DateTimeOffset.UtcNow.AddMinutes(2);
+        }
+
+        _ = Task.Run(async () =>
+        {
+            string message = IpcMessage.Encode(IpcCommands.Trigger, appKey, targetPath);
+
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                try
+                {
+                    using var client = new NamedPipeClientStream(".", IpcNames.TriggerPipe, PipeDirection.Out, PipeOptions.Asynchronous);
+                    await client.ConnectAsync(1500);
+
+                    using var writer = new StreamWriter(client) { AutoFlush = true };
+                    await writer.WriteLineAsync(message);
+
+                    _logger.LogInformation("已通知 UI 弹出密码框：{App}", appKey);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug("通知 UI 失败（第 {Attempt} 次）：{Message}", attempt, ex.Message);
+                    await Task.Delay(500);
+                }
+            }
+
+            _logger.LogWarning("无法通知 UI，清除 {App} 的提示状态。", appKey);
+            lock (_promptLock) { _activePrompts.TryRemove(appKey, out _); }
+        });
+    }
+
+    // ───────────────────────── 命令管道（UI → 服务） ─────────────────────────
+
+    private async Task RunCommandPipeAsync(CancellationToken token)
+    {
+        var security = CreatePipeSecurity();
+
+        while (!token.IsCancellationRequested)
+        {
+            NamedPipeServerStream? server = null;
+            try
+            {
+                server = NamedPipeServerStreamAcl.Create(
+                    IpcNames.CommandPipe,
+                    PipeDirection.InOut,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous,
+                    4096, 4096, security);
+
+                await server.WaitForConnectionAsync(token);
+
+                // 关键：校验客户端身份
+                var (trusted, exePath, _) = PipeClientValidator.Validate(server.SafePipeHandle.DangerousGetHandle());
+                if (!trusted)
+                {
+                    _logger.LogWarning("拒绝不可信的管道客户端：{Path}", exePath);
+                    if (_config.AuditLoggingEnabled)
+                        AuditLog.Write("IPC_REJECTED", "-", $"不可信客户端：{exePath}");
+                    server.Dispose();
+                    continue;
+                }
+
+                // 所有权转移给处理任务：不能在循环内 using，
+                // 否则下一轮迭代会提前 Dispose，导致客户端收到 Pipe is broken。
+                var ownedServer = server;
+                server = null;
+                _ = Task.Run(() => HandleCommandAsync(ownedServer), token);
+            }
+            catch (OperationCanceledException)
+            {
+                server?.Dispose();
+                break;
+            }
+            catch (Exception ex)
+            {
+                server?.Dispose();
+                _logger.LogError(ex, "命令管道异常。");
+                try { await Task.Delay(1000, token); } catch { break; }
+            }
+        }
+    }
+
+    private async Task HandleCommandAsync(NamedPipeServerStream server)
+    {
+        try
+        {
+            using (server)
+            using (var reader = new StreamReader(server))
+            using (var writer = new StreamWriter(server) { AutoFlush = true })
+            {
+                string? raw = await reader.ReadLineAsync();
+                if (string.IsNullOrEmpty(raw)) return;
+
+                var (command, args) = IpcMessage.Decode(raw);
+                _logger.LogInformation("收到 IPC 命令：{Command}", command);
+
+                switch (command)
+                {
+                    case IpcCommands.Unlock:
+                        await HandleUnlockAsync(writer, args);
+                        break;
+
+                    case IpcCommands.Cancel:
+                        if (args.Length >= 1)
+                        {
+                            lock (_promptLock) { _activePrompts.TryRemove(args[0], out _); }
+                            _logger.LogInformation("用户取消解锁：{App}", args[0]);
+                        }
+                        break;
+
+                    case IpcCommands.GetConfig:
+                        // UI 以普通权限运行，无法直接读 ProgramData（ACL 限制），
+                        // 因此通过 IPC 由服务（SYSTEM）代为读取并返回。
+                        await HandleGetConfigAsync(writer);
+                        break;
+
+                    case IpcCommands.GetLogs:
+                        // 同上：审计日志位于 ProgramData，普通权限读不到。
+                        await HandleGetLogsAsync(writer, args);
+                        break;
+
+                    case IpcCommands.RequestPrompt:
+                        // Launcher（IFEO 预启动）请求认证。
+                        // 返回语义：
+                        //   SUCCESS  → 已解锁，Launcher 应直接启动目标
+                        //   PENDING  → 已触发弹窗，Launcher 应退出等待 UI 启动
+                        if (args.Length >= 2)
+                        {
+                            string appKey = args[0].Trim().ToLowerInvariant();
+                            string targetPath = args[1];
+
+                            // 关键：先查解锁缓存。若已解锁，直接放行，
+                            // 否则 IFEO 会陷入「弹窗→认证→启动→再弹窗」死循环。
+                            if (IsUnlocked(appKey))
+                            {
+                                _logger.LogInformation("Launcher 请求认证：{App} 已解锁，直接放行。", appKey);
+                                await writer.WriteLineAsync(IpcResponses.Success);
+                            }
+                            else
+                            {
+                                _logger.LogInformation("Launcher 请求认证：{App}，触发弹窗。", appKey);
+                                TriggerPasswordPrompt(appKey, targetPath);
+                                await writer.WriteLineAsync(IpcResponses.Pending);
+                            }
+                        }
+                        else
+                        {
+                            await writer.WriteLineAsync(IpcResponses.Error);
+                        }
+                        break;
+
+                    case IpcCommands.SetPassword:
+                        await HandleSetPasswordAsync(writer, args, isUninstall: false);
+                        break;
+
+                    case IpcCommands.SetUninstallPassword:
+                        await HandleSetPasswordAsync(writer, args, isUninstall: true);
+                        break;
+
+                    case IpcCommands.SetIfeo:
+                        // IFEO 需写 HKLM，必须由服务（SYSTEM）执行
+                        await HandleSetIfeoAsync(writer, args);
+                        break;
+
+                    case IpcCommands.UninstallService:
+                        // 卸载密码由服务端校验
+                        await HandleUninstallServiceAsync(writer, args);
+                        break;
+
+                    case IpcCommands.LaunchTarget:
+                        // 由服务（SYSTEM）启动目标，可摘除/恢复 IFEO Debugger。
+                        // UI 与 Launcher 均为普通权限，无法写 HKLM。
+                        await HandleLaunchTargetAsync(writer, args);
+                        break;
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "处理命令失败。");
+        }
+    }
+
+    /// <summary>返回当前配置的 JSON（供普通权限的 UI 读取）。</summary>
+    private async Task HandleGetConfigAsync(StreamWriter writer)
+    {
+        try
+        {
+            // 返回内存中的当前配置（已解密敏感字段），
+            // 但**不返回密码哈希**，避免明文哈希经管道外泄。
+            var config = _config;
+            var safe = new AppLockConfig
+            {
+                Version = config.Version,
+                PasswordHash = null,               // 不返回哈希
+                PasswordConfigured = config.HasPassword,
+                TempUnlockMinutes = config.TempUnlockMinutes,
+                TempUnlockGlobal = config.TempUnlockGlobal,
+                MaxFailedAttempts = config.MaxFailedAttempts,
+                LockoutSeconds = config.LockoutSeconds,
+                PollingIntervalMs = config.PollingIntervalMs,
+                ProtectionEnabled = config.ProtectionEnabled,
+                AuditLoggingEnabled = config.AuditLoggingEnabled,
+                // 复制应用列表（IconSource 已标记 JsonIgnore，不会序列化）
+                ProtectedApps = config.ProtectedApps.Select(a => new ProtectedApp
+                {
+                    Id = a.Id,
+                    DisplayName = a.DisplayName,
+                    ExecutablePath = a.ExecutablePath,
+                    FileName = a.FileName,
+                    Sha256 = a.Sha256,
+                    Publisher = a.Publisher,
+                    OriginalFileName = a.OriginalFileName,
+                    Enabled = a.Enabled,
+                    AddedAt = a.AddedAt
+                }).ToList(),
+                TrustedParents = config.TrustedParents.ToList(),   // 深拷贝，避免 UI 侧修改污染服务端内存配置
+                UninstallPasswordHash = null,      // 不返回哈希
+                UninstallPasswordConfigured = config.HasUninstallPassword,
+                IfeoEnabled = config.IfeoEnabled,
+                UseSecureDesktop = config.UseSecureDesktop
+            };
+
+            // 注意：必须用单行 JSON（WriteIndented=false），
+            // 因为管道协议按行（ReadLine）传输，多行 JSON 会被截断。
+            var singleLineOptions = new JsonSerializerOptions(ConfigStore.JsonOptions)
+            {
+                WriteIndented = false
+            };
+            string json = JsonSerializer.Serialize(safe, singleLineOptions);
+            await writer.WriteLineAsync(json);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "读取配置失败。");
+            try { await writer.WriteLineAsync(IpcResponses.Error); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 返回最近的审计日志（JSON 数组，单行）。
+    /// UI 是普通权限，读不到 ProgramData\AppLock\audit.log，必须由服务代读。
+    /// args[0] = 条数（可选，默认 300，上限 2000）
+    /// </summary>
+    private async Task HandleGetLogsAsync(StreamWriter writer, string[] args)
+    {
+        try
+        {
+            int count = 300;
+            if (args.Length >= 1 && int.TryParse(args[0], out int requested))
+                count = Math.Clamp(requested, 1, 2000);
+
+            var entries = AuditLog.ReadRecent(count);
+
+            var singleLineOptions = new JsonSerializerOptions(ConfigStore.JsonOptions)
+            {
+                WriteIndented = false
+            };
+            string json = JsonSerializer.Serialize(entries, singleLineOptions);
+            await writer.WriteLineAsync(json);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "读取审计日志失败。");
+            try { await writer.WriteLineAsync(IpcResponses.Error); } catch { }
+        }
+    }
+
+    /// <summary>判断应用是否处于解锁状态（含全局解锁）。</summary>
+    private bool IsUnlocked(string appKey)
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        if (_unlockCache.TryGetValue(appKey, out var expiry) && now < expiry)
+            return true;
+
+        if (_config.TempUnlockGlobal &&
+            _unlockCache.TryGetValue("*", out var globalExpiry) && now < globalExpiry)
+            return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// 设置主密码或卸载密码。
+    /// args[0] = base64(新哈希)，args[1] = base64(旧密码明文，用于验证；首次设置时为空)
+    /// </summary>
+    private async Task HandleSetPasswordAsync(StreamWriter writer, string[] args, bool isUninstall)
+    {
+        if (args.Length < 1)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        string newHash = IpcMessage.DecodePassword(args[0]);
+        string oldPassword = args.Length >= 2 ? IpcMessage.DecodePassword(args[1]) : string.Empty;
+
+        if (string.IsNullOrWhiteSpace(newHash))
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        var config = _config;
+        string? existingHash = isUninstall ? config.UninstallPasswordHash : config.PasswordHash;
+
+        // 已有密码时，必须验证旧密码（防止他人直接改密）
+        if (!string.IsNullOrEmpty(existingHash))
+        {
+            if (!PasswordHasher.Verify(oldPassword, existingHash))
+            {
+                _logger.LogWarning("修改{Kind}密码失败：旧密码不正确。", isUninstall ? "卸载" : "主");
+                if (config.AuditLoggingEnabled)
+                    AuditLog.Write("PASSWORD_CHANGE_DENIED", "-", isUninstall ? "卸载密码" : "主密码");
+                await writer.WriteLineAsync(IpcResponses.Invalid);
+                return;
+            }
+        }
+
+        // 构造新配置（保留其他字段）
+        var updated = new AppLockConfig
+        {
+            Version = config.Version,
+            PasswordHash = isUninstall ? config.PasswordHash : newHash,
+            PasswordConfigured = isUninstall ? config.PasswordConfigured : true,
+            TempUnlockMinutes = config.TempUnlockMinutes,
+            TempUnlockGlobal = config.TempUnlockGlobal,
+            MaxFailedAttempts = config.MaxFailedAttempts,
+            LockoutSeconds = config.LockoutSeconds,
+            PollingIntervalMs = config.PollingIntervalMs,
+            ProtectionEnabled = config.ProtectionEnabled,
+            AuditLoggingEnabled = config.AuditLoggingEnabled,
+            ProtectedApps = config.ProtectedApps.ToList(),   // 深拷贝，避免与旧配置共享引用
+            TrustedParents = config.TrustedParents.ToList(),
+            UninstallPasswordHash = isUninstall ? newHash : config.UninstallPasswordHash,
+            UninstallPasswordConfigured = isUninstall ? true : config.UninstallPasswordConfigured,
+            IfeoEnabled = config.IfeoEnabled,
+            UseSecureDesktop = config.UseSecureDesktop
+        };
+
+        ConfigStore.Save(updated);
+        _config = updated;
+
+        // 主密码变更后清空解锁缓存（旧解锁状态失效）
+        if (!isUninstall) ClearAllCaches();
+
+        _logger.LogInformation("{Kind}密码已更新。", isUninstall ? "卸载" : "主");
+        if (updated.AuditLoggingEnabled)
+            AuditLog.Write("PASSWORD_CHANGED", "-", isUninstall ? "卸载密码" : "主密码");
+
+        await writer.WriteLineAsync(IpcResponses.Success);
+    }
+
+    /// <summary>
+    /// 启用/禁用 IFEO 预启动拦截。
+    /// IFEO 需写 HKLM，UI（普通权限）无权限，必须由服务（SYSTEM）执行。
+    /// args[0] = "1" 启用 / "0" 禁用
+    /// </summary>
+    private async Task HandleSetIfeoAsync(StreamWriter writer, string[] args)
+    {
+        if (args.Length < 1)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        bool enable = args[0] == "1";
+        var config = _config;
+
+        // Launcher 路径：优先服务同目录，其次 Program Files
+        string launcherPath = Path.Combine(
+            Path.GetDirectoryName(Environment.ProcessPath) ?? string.Empty,
+            "AppLock.Launcher.exe");
+
+        if (enable && !File.Exists(launcherPath))
+        {
+            _logger.LogWarning("IFEO 启用失败：找不到 Launcher：{Path}", launcherPath);
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        var exeNames = config.ProtectedApps.Select(a => a.FileName).ToList();
+
+        // 启用 IFEO 但没有任何受保护应用时，注册必然为 0 个。
+        // 直接返回错误，避免 UI 提示「已为 0 个应用注册」却把开关置为开启。
+        if (enable && exeNames.Count == 0)
+        {
+            _logger.LogWarning("IFEO 启用失败：受保护应用列表为空。");
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        try
+        {
+            if (enable)
+            {
+                var (registered, _) = IfeoManager.SyncAll(exeNames, launcherPath);
+                _logger.LogInformation("IFEO 已为 {Count} 个应用注册。", registered);
+
+                // 一个都没注册成功（如注册表访问被拒），视为失败
+                if (registered == 0)
+                {
+                    _logger.LogWarning("IFEO 注册失败：0 个应用注册成功。");
+                    await writer.WriteLineAsync(IpcResponses.Error);
+                    return;
+                }
+            }
+            else
+            {
+                foreach (string name in exeNames)
+                    IfeoManager.Unregister(name);
+                _logger.LogInformation("IFEO 已取消所有注册。");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "IFEO 操作失败。");
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        // 只有真正成功后才更新配置
+        var updated = CloneConfig(config);
+        updated.IfeoEnabled = enable;
+        ConfigStore.Save(updated);
+        _config = updated;
+
+        if (config.AuditLoggingEnabled)
+            AuditLog.Write("IFEO_CHANGED", "-", enable ? "已启用" : "已禁用");
+
+        await writer.WriteLineAsync(IpcResponses.Success);
+    }
+
+    /// <summary>
+    /// 卸载服务。卸载密码由服务端校验（UI 无权限直接 sc delete）。
+    /// args[0] = base64(卸载密码明文)
+    /// </summary>
+    private async Task HandleUninstallServiceAsync(StreamWriter writer, string[] args)
+    {
+        var config = _config;
+
+        // 若设置了卸载密码，必须验证
+        if (config.HasUninstallPassword)
+        {
+            string password = args.Length >= 1 ? IpcMessage.DecodePassword(args[0]) : string.Empty;
+
+            if (!PasswordHasher.Verify(password, config.UninstallPasswordHash))
+            {
+                _logger.LogWarning("卸载请求被拒绝：卸载密码不正确。");
+                if (config.AuditLoggingEnabled)
+                    AuditLog.Write("UNINSTALL_DENIED", "-", "卸载密码不正确");
+                await writer.WriteLineAsync(IpcResponses.Invalid);
+                return;
+            }
+        }
+
+        _logger.LogInformation("卸载密码校验通过，准备卸载服务。");
+        if (config.AuditLoggingEnabled)
+            AuditLog.Write("UNINSTALL_APPROVED", "-", "卸载密码校验通过");
+
+        await writer.WriteLineAsync(IpcResponses.Success);
+
+        // 延迟执行卸载（先让响应返回给 UI）
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(500);
+            try
+            {
+                var (ok, message) = ServiceInstaller.Uninstall();
+                _logger.LogInformation("服务卸载结果：{Ok} {Message}", ok, message);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "服务卸载失败。");
+            }
+        });
+    }
+
+    /// <summary>
+    /// 启动目标应用。由服务（SYSTEM）执行：
+    ///   1. 若启用 IFEO，临时摘除 Debugger 值（SYSTEM 有 HKLM 写权限）
+    ///   2. 用 CreateProcessAsUser 在用户会话启动（避免 Session 0 隔离）
+    ///   3. 恢复 Debugger 值
+    /// args[0] = targetPath
+    /// </summary>
+    private async Task HandleLaunchTargetAsync(StreamWriter writer, string[] args)
+    {
+        if (args.Length < 1 || string.IsNullOrWhiteSpace(args[0]))
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        string targetPath = args[0];
+        if (!File.Exists(targetPath))
+        {
+            _logger.LogWarning("启动失败：目标不存在 {Path}", targetPath);
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        string exeName = Path.GetFileName(targetPath);
+        string? savedDebugger = null;
+        bool ifeoRemoved = false;
+
+        try
+        {
+            // 1. 若启用 IFEO，临时摘除 Debugger（服务是 SYSTEM，有 HKLM 写权限）
+            if (_config.IfeoEnabled)
+            {
+                savedDebugger = IfeoManager.GetDebugger(exeName);
+                if (savedDebugger != null)
+                {
+                    ifeoRemoved = IfeoManager.Unregister(exeName);
+                    _logger.LogInformation("已临时摘除 IFEO：{Exe}", exeName);
+                }
+            }
+
+            // 2. 在用户会话启动
+            var (ok, error) = UserSessionLauncher.Launch(targetPath);
+
+            if (ok)
+            {
+                _logger.LogInformation("已在用户会话启动：{Path}", targetPath);
+                if (_config.AuditLoggingEnabled)
+                    AuditLog.Write("LAUNCHED", Path.GetFileNameWithoutExtension(exeName), targetPath);
+                await writer.WriteLineAsync(IpcResponses.Success);
+            }
+            else
+            {
+                _logger.LogError("启动失败：{Error}", error);
+                await writer.WriteLineAsync(IpcResponses.Error);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "启动目标异常。");
+            try { await writer.WriteLineAsync(IpcResponses.Error); } catch { }
+        }
+        finally
+        {
+            // 3. 恢复 IFEO Debugger
+            if (ifeoRemoved && savedDebugger != null)
+            {
+                try
+                {
+                    IfeoManager.Register(exeName, savedDebugger);
+                    _logger.LogInformation("已恢复 IFEO：{Exe}", exeName);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "恢复 IFEO 失败：{Exe}", exeName);
+                }
+            }
+        }
+    }
+
+    /// <summary>克隆配置（用于修改后保存，避免直接改 _config 引用）。</summary>
+    private static AppLockConfig CloneConfig(AppLockConfig source) => new()
+    {
+        Version = source.Version,
+        PasswordHash = source.PasswordHash,
+        PasswordConfigured = source.PasswordConfigured,
+        TempUnlockMinutes = source.TempUnlockMinutes,
+        TempUnlockGlobal = source.TempUnlockGlobal,
+        MaxFailedAttempts = source.MaxFailedAttempts,
+        LockoutSeconds = source.LockoutSeconds,
+        PollingIntervalMs = source.PollingIntervalMs,
+        ProtectionEnabled = source.ProtectionEnabled,
+        AuditLoggingEnabled = source.AuditLoggingEnabled,
+        ProtectedApps = source.ProtectedApps.ToList(),   // 深拷贝，避免与旧配置共享引用
+        TrustedParents = source.TrustedParents.ToList(),
+        UninstallPasswordHash = source.UninstallPasswordHash,
+        UninstallPasswordConfigured = source.UninstallPasswordConfigured,
+        IfeoEnabled = source.IfeoEnabled,
+        UseSecureDesktop = source.UseSecureDesktop
+    };
+
+    private async Task HandleUnlockAsync(StreamWriter writer, string[] args)
+    {
+        if (args.Length < 2)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        string appKey = args[0].Trim().ToLowerInvariant();
+        string password = IpcMessage.DecodePassword(args[1]);
+
+        // 取快照，避免执行过程中配置/策略被替换导致状态不一致
+        var config = _config;
+        var throttle = _throttle;
+
+        // 冷却检查
+        if (throttle.IsLockedOut)
+        {
+            int remaining = throttle.RemainingLockoutSeconds;
+            _logger.LogWarning("密码尝试处于冷却期，剩余 {Seconds} 秒。", remaining);
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("LOCKED_OUT", appKey, $"冷却中，剩余 {remaining}s");
+            await writer.WriteLineAsync($"{IpcResponses.LockedOut}|{remaining}");
+            return;
+        }
+
+        if (!config.HasPassword)
+        {
+            _logger.LogWarning("尚未设置密码，拒绝解锁请求。");
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        if (!PasswordHasher.Verify(password, config.PasswordHash))
+        {
+            int lockout = throttle.RecordFailure();
+            int failedCount = throttle.FailedCount;
+            _logger.LogWarning("密码错误（{App}），连续失败 {Count} 次。", appKey, failedCount);
+
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("INVALID_PASSWORD", appKey, $"连续失败 {failedCount} 次");
+
+            if (lockout > 0)
+            {
+                _logger.LogWarning("触发冷却 {Seconds} 秒。", lockout);
+                await writer.WriteLineAsync($"{IpcResponses.LockedOut}|{lockout}");
+            }
+            else
+            {
+                await writer.WriteLineAsync(IpcResponses.Invalid);
+            }
+            return;
+        }
+
+        // 验证成功
+        throttle.RecordSuccess();
+
+        // 临时解锁时长。配置为 0 或负数时按 1 分钟处理（UI 已限制最小 1 分钟），
+        // 避免出现「解锁后立刻又要求输入密码」的异常体验。
+        int minutes = Math.Max(1, config.TempUnlockMinutes);
+        var duration = TimeSpan.FromMinutes(minutes);
+
+        if (config.TempUnlockGlobal)
+            _unlockCache["*"] = DateTimeOffset.UtcNow.Add(duration);
+        else
+            _unlockCache[appKey] = DateTimeOffset.UtcNow.Add(duration);
+
+        lock (_promptLock) { _activePrompts.TryRemove(appKey, out _); }
+
+        _logger.LogInformation("解锁成功：{App}，有效期 {Minutes} 分钟。", appKey, minutes);
+        if (config.AuditLoggingEnabled)
+            AuditLog.Write("UNLOCK", appKey, $"有效期 {minutes} 分钟（全局={config.TempUnlockGlobal}）");
+
+        await writer.WriteLineAsync(IpcResponses.Success);
+    }
+
+    // ───────────────────────── 配置管道（Manager → 服务） ─────────────────────────
+
+    private async Task RunConfigPipeAsync(CancellationToken token)
+    {
+        var security = CreatePipeSecurity();
+
+        while (!token.IsCancellationRequested)
+        {
+            NamedPipeServerStream? server = null;
+            try
+            {
+                server = NamedPipeServerStreamAcl.Create(
+                    IpcNames.ConfigPipe,
+                    PipeDirection.InOut,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous,
+                    65536, 65536, security);
+
+                await server.WaitForConnectionAsync(token);
+
+                var (trusted, exePath, _) = PipeClientValidator.Validate(server.SafePipeHandle.DangerousGetHandle());
+                if (!trusted)
+                {
+                    _logger.LogWarning("拒绝不可信的配置客户端：{Path}", exePath);
+                    server.Dispose();
+                    continue;
+                }
+
+                // 所有权转移给处理任务，避免循环内 using 提前释放
+                var ownedServer = server;
+                server = null;
+                _ = Task.Run(() => HandleConfigUpdateAsync(ownedServer), token);
+            }
+            catch (OperationCanceledException)
+            {
+                server?.Dispose();
+                break;
+            }
+            catch (Exception ex)
+            {
+                server?.Dispose();
+                _logger.LogError(ex, "配置管道异常。");
+                try { await Task.Delay(1000, token); } catch { break; }
+            }
+        }
+    }
+
+    private async Task HandleConfigUpdateAsync(NamedPipeServerStream server)
+    {
+        try
+        {
+            using (server)
+            using (var reader = new StreamReader(server))
+            using (var writer = new StreamWriter(server) { AutoFlush = true })
+            {
+                string? raw = await reader.ReadLineAsync();
+                if (string.IsNullOrEmpty(raw)) return;
+
+                var (command, args) = IpcMessage.Decode(raw);
+                if (command != IpcCommands.UpdateConfig || args.Length < 1)
+                {
+                    await writer.WriteLineAsync(IpcResponses.Error);
+                    return;
+                }
+
+                string json = string.Join('|', args);
+                var newConfig = JsonSerializer.Deserialize<AppLockConfig>(json, ConfigStore.JsonOptions);
+
+                if (newConfig == null)
+                {
+                    await writer.WriteLineAsync(IpcResponses.Error);
+                    return;
+                }
+
+                // 关键：密码字段为「服务独有」，UPDATE_CONFIG 永不覆盖。
+                // UI 通过 GET_CONFIG 拿到的配置里 PasswordHash 恒为 null，
+                // 若直接落盘会把主密码抹掉，导致所有应用永久无法解锁。
+                // 密码只能通过 SET_PASSWORD / SET_UNINSTALL_PASSWORD 专用命令修改。
+                var current = _config;
+                newConfig.PasswordHash = current.PasswordHash;
+                newConfig.PasswordConfigured = current.PasswordConfigured;
+                newConfig.UninstallPasswordHash = current.UninstallPasswordHash;
+                newConfig.UninstallPasswordConfigured = current.UninstallPasswordConfigured;
+
+                ConfigStore.Save(newConfig);
+                _config = newConfig;
+                ClearAllCaches();
+
+                _logger.LogInformation("配置已通过 IPC 更新（密码字段保持不变）。");
+                if (_config.AuditLoggingEnabled)
+                    AuditLog.Write("CONFIG_UPDATE", "-", $"保护 {newConfig.ProtectedApps.Count} 个应用");
+
+                await writer.WriteLineAsync(IpcResponses.Success);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "配置更新失败。");
+        }
+    }
+
+    // ───────────────────────── 管道安全 ─────────────────────────
+
+    private static PipeSecurity CreatePipeSecurity()
+    {
+        var security = new PipeSecurity();
+
+        // 拒绝网络访问
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Deny));
+
+        // 允许交互式用户（后续由 PipeClientValidator 做二次校验）
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
+            PipeAccessRights.ReadWrite, AccessControlType.Allow));
+
+        // SYSTEM 完全控制
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Allow));
+
+        return security;
+    }
+}

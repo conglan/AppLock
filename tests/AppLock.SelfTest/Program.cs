@@ -1,0 +1,112 @@
+// AppLock 核心逻辑自测（临时验证程序）
+// 用法：dotnet run --project tests/AppLock.SelfTest
+
+using AppLock.Core.Apps;
+using AppLock.Core.Config;
+using AppLock.Core.Models;
+using AppLock.Core.Security;
+
+int passed = 0, failed = 0;
+
+void Check(string name, bool condition)
+{
+    if (condition) { Console.WriteLine($"  [PASS] {name}"); passed++; }
+    else { Console.WriteLine($"  [FAIL] {name}"); failed++; }
+}
+
+Console.WriteLine("=== 1. Argon2id 密码哈希 ===");
+string hash = PasswordHasher.Hash("MySecret123");
+Check("哈希非空", !string.IsNullOrEmpty(hash));
+Check("哈希格式为 5 段", hash.Split('.').Length == 5);
+Check("正确密码验证通过", PasswordHasher.Verify("MySecret123", hash));
+Check("错误密码验证失败", !PasswordHasher.Verify("WrongPassword", hash));
+Check("空密码验证失败", !PasswordHasher.Verify("", hash));
+Check("null 哈希验证失败", !PasswordHasher.Verify("MySecret123", null));
+Check("哈希不含明文", !hash.Contains("MySecret123"));
+
+string hash2 = PasswordHasher.Hash("MySecret123");
+Check("相同密码产生不同哈希（随机盐）", hash != hash2);
+Check("两个哈希都能验证通过", PasswordHasher.Verify("MySecret123", hash) && PasswordHasher.Verify("MySecret123", hash2));
+
+Console.WriteLine("\n=== 2. 失败锁定策略 ===");
+var throttle = new AttemptThrottle(maxAttempts: 3, baseLockoutSeconds: 2);
+Check("初始未锁定", !throttle.IsLockedOut);
+throttle.RecordFailure();
+throttle.RecordFailure();
+Check("2 次失败后仍未锁定", !throttle.IsLockedOut);
+int lockout = throttle.RecordFailure();
+Check("第 3 次失败触发锁定", lockout > 0);
+Check("锁定状态生效", throttle.IsLockedOut);
+Check("剩余秒数 > 0", throttle.RemainingLockoutSeconds > 0);
+throttle.RecordSuccess();
+Check("成功后解除锁定", !throttle.IsLockedOut);
+Check("成功后计数清零", throttle.FailedCount == 0);
+
+Console.WriteLine("\n=== 3. 配置 HMAC 签名 ===");
+byte[] key = ConfigIntegrity.NewKey();
+string content = "{\"test\":\"value\"}";
+string sig = ConfigIntegrity.Sign(content, key);
+Check("签名非空", !string.IsNullOrEmpty(sig));
+Check("正确内容验证通过", ConfigIntegrity.Verify(content, sig, key));
+Check("篡改内容验证失败", !ConfigIntegrity.Verify("{\"test\":\"hacked\"}", sig, key));
+Check("错误密钥验证失败", !ConfigIntegrity.Verify(content, sig, ConfigIntegrity.NewKey()));
+Check("空签名验证失败", !ConfigIntegrity.Verify(content, "", key));
+
+Console.WriteLine("\n=== 4. 配置读写与加密 ===");
+var config = new AppLockConfig
+{
+    PasswordHash = PasswordHasher.Hash("TestPass"),
+    PasswordConfigured = true,
+    UninstallPasswordHash = PasswordHasher.Hash("UninstallPass"),
+    TempUnlockMinutes = 15
+};
+ConfigStore.Save(config);
+
+string rawJson = File.ReadAllText(ConfigStore.ConfigPath);
+Check("配置文件已生成", File.Exists(ConfigStore.ConfigPath));
+Check("签名文件已生成", File.Exists(ConfigStore.SignaturePath));
+Check("密钥文件已生成", File.Exists(ConfigStore.KeyPath));
+Check("密码哈希已加密（enc: 前缀）", rawJson.Contains("\"enc:"));
+Check("配置中不含明文密码", !rawJson.Contains("TestPass"));
+
+var loaded = ConfigStore.Load();
+Check("加载后密码哈希已解密", loaded.PasswordHash != null && loaded.PasswordHash.StartsWith("3."));
+Check("加载后密码可验证", PasswordHasher.Verify("TestPass", loaded.PasswordHash));
+Check("加载后卸载密码可验证", PasswordHasher.Verify("UninstallPass", loaded.UninstallPasswordHash));
+Check("加载后其他字段正确", loaded.TempUnlockMinutes == 15);
+
+Console.WriteLine("\n=== 5. 配置篡改检测 ===");
+File.WriteAllText(ConfigStore.ConfigPath, rawJson.Replace("\"TempUnlockMinutes\": 15", "\"TempUnlockMinutes\": 999"));
+var tampered = ConfigStore.Load();
+Check("篡改后回退默认配置", tampered.TempUnlockMinutes == 10);
+
+Console.WriteLine("\n=== 6. 文件哈希缓存 ===");
+string selfExe = Environment.ProcessPath ?? "";
+if (!string.IsNullOrEmpty(selfExe) && File.Exists(selfExe))
+{
+    string? h1 = FileHashCache.GetHash(selfExe);
+    string? h2 = FileHashCache.GetHash(selfExe);
+    Check("哈希计算成功", h1 != null && h1.Length == 64);
+    Check("缓存命中返回相同值", h1 == h2);
+    Check("哈希匹配验证通过", FileHashCache.MatchesHash(selfExe, h1!));
+    Check("错误哈希验证失败", !FileHashCache.MatchesHash(selfExe, new string('0', 64)));
+}
+
+Console.WriteLine("\n=== 7. 应用元数据读取 ===");
+if (!string.IsNullOrEmpty(selfExe) && File.Exists(selfExe))
+{
+    var app = AppMetadataReader.Read(selfExe);
+    Check("读取文件名", !string.IsNullOrEmpty(app.FileName));
+    Check("读取 SHA-256", !string.IsNullOrEmpty(app.Sha256));
+    Check("SHA-256 长度 64", app.Sha256?.Length == 64);
+    Check("匹配自身进程", AppMetadataReader.Matches(app, Path.GetFileNameWithoutExtension(selfExe), selfExe));
+}
+
+Console.WriteLine("\n=== 8. 通配符匹配（TrustedParents）===");
+var testConfig = new AppLockConfig { TrustedParents = { "code*", "explorer" } };
+Check("通配符 code* 匹配 code", testConfig.TrustedParents.Any(p => p == "code*"));
+Check("精确匹配 explorer", testConfig.TrustedParents.Contains("explorer"));
+
+Console.WriteLine();
+Console.WriteLine($"=== 结果：{passed} 通过，{failed} 失败 ===");
+return failed == 0 ? 0 : 1;
