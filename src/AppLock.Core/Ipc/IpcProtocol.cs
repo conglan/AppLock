@@ -22,6 +22,13 @@ public static class IpcCommands
     /// <summary>UI 取消解锁：CANCEL|appKey</summary>
     public const string Cancel = "CANCEL";
 
+    /// <summary>
+    /// 校验主密码（不产生解锁状态）：VERIFY_PASSWORD|base64(password)
+    /// 用于「退出 UI」「关闭保护」等敏感操作前的身份确认。
+    /// 响应：SUCCESS / INVALID / LOCKED_OUT|秒数
+    /// </summary>
+    public const string VerifyPassword = "VERIFY_PASSWORD";
+
     /// <summary>Manager 更新配置：UPDATE_CONFIG|json</summary>
     public const string UpdateConfig = "UPDATE_CONFIG";
 
@@ -45,6 +52,13 @@ public static class IpcCommands
     /// 设置卸载密码：SET_UNINSTALL_PASSWORD|base64(newHash)|base64(oldPasswordForVerify)
     /// </summary>
     public const string SetUninstallPassword = "SET_UNINSTALL_PASSWORD";
+
+    /// <summary>
+    /// 设置退出密码：SET_EXIT_PASSWORD|base64(newHash)|base64(oldPasswordForVerify)
+    /// newHash 为空表示清除独立退出密码（回退为校验主密码）。
+    /// 旧密码校验规则：已设退出密码则验退出密码，否则验主密码。
+    /// </summary>
+    public const string SetExitPassword = "SET_EXIT_PASSWORD";
 
     /// <summary>Launcher 请求弹窗认证：REQUEST_PROMPT|appKey|targetPath</summary>
     public const string RequestPrompt = "REQUEST_PROMPT";

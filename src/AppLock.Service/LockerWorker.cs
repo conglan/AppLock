@@ -517,6 +517,12 @@ public sealed class LockerWorker : BackgroundService
                         }
                         break;
 
+                    case IpcCommands.VerifyPassword:
+                        // 仅校验密码，不写入解锁缓存。
+                        // 用于「退出 UI」「关闭保护」等敏感操作前的身份确认。
+                        await HandleVerifyPasswordAsync(writer, args);
+                        break;
+
                     case IpcCommands.GetConfig:
                         // UI 以普通权限运行，无法直接读 ProgramData（ACL 限制），
                         // 因此通过 IPC 由服务（SYSTEM）代为读取并返回。
@@ -564,6 +570,10 @@ public sealed class LockerWorker : BackgroundService
 
                     case IpcCommands.SetUninstallPassword:
                         await HandleSetPasswordAsync(writer, args, isUninstall: true);
+                        break;
+
+                    case IpcCommands.SetExitPassword:
+                        await HandleSetExitPasswordAsync(writer, args);
                         break;
 
                     case IpcCommands.SetIfeo:
@@ -627,8 +637,11 @@ public sealed class LockerWorker : BackgroundService
                 TrustedParents = config.TrustedParents.ToList(),   // 深拷贝，避免 UI 侧修改污染服务端内存配置
                 UninstallPasswordHash = null,      // 不返回哈希
                 UninstallPasswordConfigured = config.HasUninstallPassword,
+                ExitPasswordHash = null,           // 不返回哈希
+                ExitPasswordConfigured = config.HasExitPassword,
                 IfeoEnabled = config.IfeoEnabled,
-                UseSecureDesktop = config.UseSecureDesktop
+                UseSecureDesktop = config.UseSecureDesktop,
+                HideTrayIcon = config.HideTrayIcon
             };
 
             // 注意：必须用单行 JSON（WriteIndented=false），
@@ -674,6 +687,63 @@ public sealed class LockerWorker : BackgroundService
             _logger.LogError(ex, "读取审计日志失败。");
             try { await writer.WriteLineAsync(IpcResponses.Error); } catch { }
         }
+    }
+
+    /// <summary>
+    /// 仅校验主密码，不产生解锁状态。
+    /// 用于「退出 UI」「关闭保护」等敏感操作前的身份确认。
+    /// args[0] = base64(密码明文)
+    /// 响应：SUCCESS / INVALID / LOCKED_OUT|秒数 / ERROR
+    /// </summary>
+    private async Task HandleVerifyPasswordAsync(StreamWriter writer, string[] args)
+    {
+        if (args.Length < 1)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        string password = IpcMessage.DecodePassword(args[0]);
+
+        var config = _config;
+        var throttle = _throttle;
+
+        // 与解锁共用同一套失败锁定，避免绕过冷却期暴力猜测
+        if (throttle.IsLockedOut)
+        {
+            int remaining = throttle.RemainingLockoutSeconds;
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("LOCKED_OUT", "-", $"校验密码处于冷却期，剩余 {remaining}s");
+            await writer.WriteLineAsync($"{IpcResponses.LockedOut}|{remaining}");
+            return;
+        }
+
+        if (!config.HasPassword)
+        {
+            // 未设置密码时，敏感操作无需验证
+            await writer.WriteLineAsync(IpcResponses.Success);
+            return;
+        }
+
+        // 优先校验独立退出密码；未设置时回退为主密码
+        string? targetHash = config.HasExitPassword ? config.ExitPasswordHash : config.PasswordHash;
+
+        if (!PasswordHasher.Verify(password, targetHash))
+        {
+            int lockout = throttle.RecordFailure();
+            int failedCount = throttle.FailedCount;
+
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("INVALID_PASSWORD", "-", $"校验密码失败，连续 {failedCount} 次");
+
+            await writer.WriteLineAsync(lockout > 0
+                ? $"{IpcResponses.LockedOut}|{lockout}"
+                : IpcResponses.Invalid);
+            return;
+        }
+
+        throttle.RecordSuccess();
+        await writer.WriteLineAsync(IpcResponses.Success);
     }
 
     /// <summary>判断应用是否处于解锁状态（含全局解锁）。</summary>
@@ -745,8 +815,11 @@ public sealed class LockerWorker : BackgroundService
             TrustedParents = config.TrustedParents.ToList(),
             UninstallPasswordHash = isUninstall ? newHash : config.UninstallPasswordHash,
             UninstallPasswordConfigured = isUninstall ? true : config.UninstallPasswordConfigured,
+            ExitPasswordHash = config.ExitPasswordHash,
+            ExitPasswordConfigured = config.ExitPasswordConfigured,
             IfeoEnabled = config.IfeoEnabled,
-            UseSecureDesktop = config.UseSecureDesktop
+            UseSecureDesktop = config.UseSecureDesktop,
+            HideTrayIcon = config.HideTrayIcon
         };
 
         ConfigStore.Save(updated);
@@ -758,6 +831,57 @@ public sealed class LockerWorker : BackgroundService
         _logger.LogInformation("{Kind}密码已更新。", isUninstall ? "卸载" : "主");
         if (updated.AuditLoggingEnabled)
             AuditLog.Write("PASSWORD_CHANGED", "-", isUninstall ? "卸载密码" : "主密码");
+
+        await writer.WriteLineAsync(IpcResponses.Success);
+    }
+
+    /// <summary>
+    /// 设置或清除独立退出密码。
+    /// args[0] = base64(新哈希)，空字符串表示清除（回退为校验主密码）
+    /// args[1] = base64(旧密码明文，用于验证)
+    ///
+    /// 旧密码校验规则：已设退出密码则验退出密码，否则验主密码。
+    /// </summary>
+    private async Task HandleSetExitPasswordAsync(StreamWriter writer, string[] args)
+    {
+        if (args.Length < 1)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        string newHash = IpcMessage.DecodePassword(args[0]);
+        string oldPassword = args.Length >= 2 ? IpcMessage.DecodePassword(args[1]) : string.Empty;
+
+        var config = _config;
+
+        // 旧密码校验：已设退出密码则验退出密码，否则验主密码
+        string? guardHash = config.HasExitPassword ? config.ExitPasswordHash : config.PasswordHash;
+
+        if (!string.IsNullOrEmpty(guardHash))
+        {
+            if (!PasswordHasher.Verify(oldPassword, guardHash))
+            {
+                _logger.LogWarning("修改退出密码失败：旧密码不正确。");
+                if (config.AuditLoggingEnabled)
+                    AuditLog.Write("PASSWORD_CHANGE_DENIED", "-", "退出密码");
+                await writer.WriteLineAsync(IpcResponses.Invalid);
+                return;
+            }
+        }
+
+        bool clearing = string.IsNullOrWhiteSpace(newHash);
+
+        var updated = CloneConfig(config);
+        updated.ExitPasswordHash = clearing ? null : newHash;
+        updated.ExitPasswordConfigured = !clearing;
+
+        ConfigStore.Save(updated);
+        _config = updated;
+
+        _logger.LogInformation(clearing ? "独立退出密码已清除（回退为主密码）。" : "退出密码已更新。");
+        if (updated.AuditLoggingEnabled)
+            AuditLog.Write("PASSWORD_CHANGED", "-", clearing ? "退出密码已清除" : "退出密码");
 
         await writer.WriteLineAsync(IpcResponses.Success);
     }
@@ -871,18 +995,37 @@ public sealed class LockerWorker : BackgroundService
 
         await writer.WriteLineAsync(IpcResponses.Success);
 
-        // 延迟执行卸载（先让响应返回给 UI）
-        _ = Task.Run(async () =>
+        // 关键：不能在服务进程内直接调用 ServiceInstaller.Uninstall()。
+        // 它会执行 `sc stop AppLock`，而当前进程**就是** AppLock 服务，
+        // 停止自己会导致后续 `sc delete` 永远执行不到，服务残留无法删除。
+        //
+        // 正确做法：启动一个独立的、脱离服务生命周期的进程来执行卸载。
+        // 用 cmd.exe 延迟 2 秒后依次执行 stop + delete，此时本进程已退出。
+        _ = Task.Run(() =>
         {
-            await Task.Delay(500);
             try
             {
-                var (ok, message) = ServiceInstaller.Uninstall();
-                _logger.LogInformation("服务卸载结果：{Ok} {Message}", ok, message);
+                string script =
+                    $"timeout /t 2 /nobreak >nul & " +
+                    $"sc.exe stop {ServiceInstaller.ServiceName} >nul 2>&1 & " +
+                    $"timeout /t 2 /nobreak >nul & " +
+                    $"sc.exe delete {ServiceInstaller.ServiceName}";
+
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c {script}",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+                };
+
+                System.Diagnostics.Process.Start(psi);
+                _logger.LogInformation("已启动独立卸载进程（延迟执行 stop + delete）。");
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "服务卸载失败。");
+                _logger.LogError(ex, "启动卸载进程失败。");
             }
         });
     }
@@ -983,8 +1126,11 @@ public sealed class LockerWorker : BackgroundService
         TrustedParents = source.TrustedParents.ToList(),
         UninstallPasswordHash = source.UninstallPasswordHash,
         UninstallPasswordConfigured = source.UninstallPasswordConfigured,
+        ExitPasswordHash = source.ExitPasswordHash,
+        ExitPasswordConfigured = source.ExitPasswordConfigured,
         IfeoEnabled = source.IfeoEnabled,
-        UseSecureDesktop = source.UseSecureDesktop
+        UseSecureDesktop = source.UseSecureDesktop,
+        HideTrayIcon = source.HideTrayIcon
     };
 
     private async Task HandleUnlockAsync(StreamWriter writer, string[] args)
@@ -1145,6 +1291,8 @@ public sealed class LockerWorker : BackgroundService
                 var current = _config;
                 newConfig.PasswordHash = current.PasswordHash;
                 newConfig.PasswordConfigured = current.PasswordConfigured;
+                newConfig.ExitPasswordHash = current.ExitPasswordHash;
+                newConfig.ExitPasswordConfigured = current.ExitPasswordConfigured;
                 newConfig.UninstallPasswordHash = current.UninstallPasswordHash;
                 newConfig.UninstallPasswordConfigured = current.UninstallPasswordConfigured;
 

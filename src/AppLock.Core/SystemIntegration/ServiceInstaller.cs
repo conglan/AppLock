@@ -40,14 +40,28 @@ public static class ServiceInstaller
         }
     }
 
-    /// <summary>安装服务。返回 (成功, 消息)。</summary>
+    /// <summary>
+    /// 安装服务。返回 (成功, 消息)。
+    ///
+    /// 幂等：若服务已存在（如覆盖安装/升级），先停止并删除再重新创建，
+    /// 避免安装包因「服务已安装」而中断。
+    /// </summary>
     public static (bool Success, string Message) Install(string serviceExePath)
     {
         if (!File.Exists(serviceExePath))
             return (false, $"找不到服务程序：{serviceExePath}");
 
         if (IsInstalled())
-            return (false, "服务已安装。请先卸载再重新安装。");
+        {
+            // 覆盖安装：先清理旧服务
+            RunSc($"stop {ServiceName}");
+            Thread.Sleep(1200);
+            RunSc($"delete {ServiceName}");
+            Thread.Sleep(800);
+
+            if (IsInstalled())
+                return (false, "旧服务无法删除，请手动执行 sc.exe delete AppLock 后重试。");
+        }
 
         var (ok, output) = RunSc($"create {ServiceName} binPath= \"{serviceExePath}\" start= auto");
         if (!ok) return (false, $"创建服务失败：{output}");

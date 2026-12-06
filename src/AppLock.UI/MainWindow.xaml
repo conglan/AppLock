@@ -3,6 +3,7 @@
                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
                  Title="AppLock · 应用锁"
+                 Icon="/AppLock.UI;component/app.ico"
                  Width="1000" Height="680"
                  MinWidth="820" MinHeight="560"
                  WindowStartupLocation="CenterScreen"
@@ -16,11 +17,7 @@
         </Grid.RowDefinitions>
 
         <!-- 标题栏 -->
-        <ui:TitleBar Grid.Row="0" Title="AppLock · 应用锁" ShowMaximize="True" ShowMinimize="True">
-            <ui:TitleBar.Icon>
-                <ui:SymbolIcon Symbol="LockClosed24" />
-            </ui:TitleBar.Icon>
-        </ui:TitleBar>
+        <ui:TitleBar Grid.Row="0" Title="AppLock · 应用锁" ShowMaximize="True" ShowMinimize="True" />
 
         <!-- 主体：左侧导航 + 右侧内容 -->
         <Grid Grid.Row="1">
@@ -295,6 +292,19 @@
 
                         <Border Style="{StaticResource CardBorder}">
                             <StackPanel>
+                                <TextBlock Text="托盘图标" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
+                                           Text="隐藏托盘图标后，他人无法通过托盘菜单发现或操作 AppLock。密码框功能不受影响，仍可通过开始菜单打开设置。" />
+                                <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
+                                           Foreground="{StaticResource DangerBrush}"
+                                           Text="⚠ 隐藏后托盘「退出」入口也会消失，只能通过任务管理器结束进程。" />
+                                <ui:ToggleSwitch x:Name="HideTrayToggle" Content="隐藏托盘图标"
+                                                 Checked="HideTrayToggle_Changed" Unchecked="HideTrayToggle_Changed" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
                                 <TextBlock Text="预启动拦截（IFEO）" Style="{StaticResource SectionTitle}" />
                                 <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
                                            Text="注册后系统启动受保护应用时会先运行认证程序，实现零闪烁拦截。需要管理员权限。注意：IFEO 按文件名匹配，改名可绕过，因此仍需服务轮询兜底。" />
@@ -312,6 +322,22 @@
                                     <ui:Button Content="设置卸载密码" Icon="{ui:SymbolIcon Key24}" Appearance="Primary"
                                                Click="SetUninstallPassword_Click" Margin="0,0,8,0" />
                                     <TextBlock x:Name="UninstallPasswordStatusText" VerticalAlignment="Center"
+                                               Style="{StaticResource HintText}" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <TextBlock Text="退出保护" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
+                                           Text="退出 AppLock（托盘菜单「退出」）需要验证密码。默认使用应用锁主密码；也可设置独立的退出密码。" />
+                                <StackPanel Orientation="Horizontal">
+                                    <ui:Button Content="设置退出密码" Icon="{ui:SymbolIcon Key24}" Appearance="Primary"
+                                               Click="SetExitPassword_Click" Margin="0,0,8,0" />
+                                    <ui:Button Content="清除（用主密码）" Icon="{ui:SymbolIcon Delete24}" Appearance="Secondary"
+                                               Click="ClearExitPassword_Click" Margin="0,0,8,0" />
+                                    <TextBlock x:Name="ExitPasswordStatusText" VerticalAlignment="Center"
                                                Style="{StaticResource HintText}" />
                                 </StackPanel>
                             </StackPanel>

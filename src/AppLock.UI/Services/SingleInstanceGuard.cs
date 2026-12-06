@@ -12,6 +12,7 @@ public sealed class SingleInstanceGuard : IDisposable
     private readonly string _pipeName;
     private readonly Mutex _mutex;
     private CancellationTokenSource? _cts;
+    private bool _disposed;
 
     public bool IsFirstInstance { get; }
 
@@ -70,6 +71,7 @@ public sealed class SingleInstanceGuard : IDisposable
                     if (msg == "SHOW") onSignal();
                 }
                 catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }   // CTS 已释放（退出中），静默退出循环
                 catch
                 {
                     try { await Task.Delay(300, token); } catch { break; }
@@ -80,9 +82,18 @@ public sealed class SingleInstanceGuard : IDisposable
 
     public void Dispose()
     {
-        _cts?.Cancel();
-        _cts?.Dispose();
+        // 幂等：App.ExitApplication 与 App.OnExit 会各调用一次 Dispose，
+        // 重复 Cancel 已释放的 CancellationTokenSource 会抛 ObjectDisposedException。
+        if (_disposed) return;
+        _disposed = true;
+
+        try { _cts?.Cancel(); }
+        catch (ObjectDisposedException) { }
+
+        try { _cts?.Dispose(); }
+        catch (ObjectDisposedException) { }
+
         try { _mutex.ReleaseMutex(); } catch { }
-        _mutex.Dispose();
+        try { _mutex.Dispose(); } catch { }
     }
 }

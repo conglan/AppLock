@@ -1,5 +1,6 @@
 ﻿using System.Windows;
 using System.Windows.Threading;
+using AppLock.Core.Ipc;
 using AppLock.UI.Services;
 using Hardcodet.Wpf.TaskbarNotification;
 
@@ -48,6 +49,37 @@ public partial class App : Application
         var main = new MainWindow();
         MainWindow = main;
         main.Show();
+
+        // 应用「隐藏托盘图标」配置（异步读取，不阻塞启动）
+        _ = ApplyTrayVisibilityAsync();
+    }
+
+    /// <summary>读取配置并应用托盘图标可见性。</summary>
+    private async Task ApplyTrayVisibilityAsync()
+    {
+        try
+        {
+            var config = await GetConfigAsync();
+            SetTrayIconVisible(!(config?.HideTrayIcon ?? false));
+        }
+        catch
+        {
+            // 读取失败时保持默认（显示托盘）
+        }
+    }
+
+    /// <summary>
+    /// 设置托盘图标是否可见。
+    /// 隐藏时同时清空右键菜单，避免残留可点击区域。
+    /// </summary>
+    public void SetTrayIconVisible(bool visible)
+    {
+        if (_trayIcon == null) return;
+
+        Dispatcher.Invoke(() =>
+        {
+            _trayIcon.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        });
     }
 
     /// <summary>创建托盘图标。关闭主窗口后仍可通过托盘重新打开。</summary>
@@ -68,7 +100,7 @@ public partial class App : Application
         menu.Items.Add(new System.Windows.Controls.Separator());
 
         var exitItem = new System.Windows.Controls.MenuItem { Header = "退出" };
-        exitItem.Click += (_, _) => ExitApplication();
+        exitItem.Click += async (_, _) => await ExitApplicationAsync();
         menu.Items.Add(exitItem);
 
         _trayIcon.ContextMenu = menu;
@@ -81,6 +113,8 @@ public partial class App : Application
         {
             if (MainWindow is MainWindow mw)
             {
+                // 窗口隐藏期间已释放界面资源，Show() 会触发 IsVisibleChanged
+                // 重新加载数据（见 MainWindow.OnIsVisibleChanged）。
                 mw.Show();
                 mw.WindowState = WindowState.Normal;
                 mw.Activate();
@@ -94,12 +128,85 @@ public partial class App : Application
         });
     }
 
+    /// <summary>
+    /// 退出 UI 前必须验证主密码。
+    ///
+    /// 为什么需要验证：
+    ///   1. 退出 UI 后，受保护应用被拦截时无人弹密码框 → 用户自己也被锁死
+    ///   2. 否则任何人都能反复退出 UI 骚扰用户（拒绝服务）
+    ///
+    /// 注意：退出 UI **不会**绕过保护（服务在 Session 0 独立运行），
+    /// 但会让保护变成「只拦不放」，所以必须验证。
+    /// </summary>
+    private async Task ExitApplicationAsync()
+    {
+        // 未设置主密码时无需验证（此时保护本身也不生效）
+        var config = await GetConfigAsync();
+        if (config == null || !config.PasswordConfigured)
+        {
+            ExitApplication();
+            return;
+        }
+
+        // 提示文案随是否设置独立退出密码变化
+        string prompt = config.ExitPasswordConfigured
+            ? "退出 AppLock 需要验证退出密码"
+            : "退出 AppLock 需要验证应用锁密码";
+
+        var verify = new Views.VerifyPasswordWindow(prompt);
+        if (verify.ShowDialog() != true)
+            return;
+
+        string response = await Services.ServiceClient.VerifyPasswordAsync(verify.Password);
+
+        if (response == IpcResponses.Success)
+        {
+            ExitApplication();
+            return;
+        }
+
+        if (response.StartsWith(IpcResponses.LockedOut, StringComparison.Ordinal))
+        {
+            string[] parts = response.Split('|');
+            string seconds = parts.Length > 1 ? parts[1] : "60";
+            MessageBox.Show($"尝试次数过多，请等待 {seconds} 秒后重试。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else if (response == IpcResponses.Invalid)
+        {
+            MessageBox.Show("密码不正确，已取消退出。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            MessageBox.Show("无法连接到 AppLock 服务，已取消退出。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    /// <summary>通过 IPC 读取配置（失败返回 null）。</summary>
+    private static async Task<AppLock.Core.Models.AppLockConfig?> GetConfigAsync()
+    {
+        try
+        {
+            string? json = await Services.ServiceClient.GetConfigAsync();
+            if (string.IsNullOrEmpty(json)) return null;
+
+            return System.Text.Json.JsonSerializer.Deserialize<AppLock.Core.Models.AppLockConfig>(
+                json, AppLock.Core.Config.ConfigStore.JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private void ExitApplication()
     {
+        // 只置标志并 Shutdown；资源释放统一由 OnExit 负责，
+        // 避免 ExitApplication 与 OnExit 各释放一次导致
+        // ObjectDisposedException（CancellationTokenSource has been disposed）。
         IsExiting = true;
-        _trayIcon?.Dispose();
-        _listener?.Dispose();
-        _guard?.Dispose();
         Shutdown();
     }
 

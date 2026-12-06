@@ -112,6 +112,7 @@ public static class ConfigStore
             // 解密敏感字段
             config.PasswordHash = UnprotectSecret(config.PasswordHash);
             config.UninstallPasswordHash = UnprotectSecret(config.UninstallPasswordHash);
+            config.ExitPasswordHash = UnprotectSecret(config.ExitPasswordHash);
 
             return config;
         }
@@ -186,8 +187,11 @@ public static class ConfigStore
             TrustedParents = source.TrustedParents,
             UninstallPasswordHash = ProtectSecret(source.UninstallPasswordHash),
             UninstallPasswordConfigured = source.UninstallPasswordConfigured,
+            ExitPasswordHash = ProtectSecret(source.ExitPasswordHash),
+            ExitPasswordConfigured = source.ExitPasswordConfigured,
             IfeoEnabled = source.IfeoEnabled,
-            UseSecureDesktop = source.UseSecureDesktop
+            UseSecureDesktop = source.UseSecureDesktop,
+            HideTrayIcon = source.HideTrayIcon
         };
         return copy;
     }

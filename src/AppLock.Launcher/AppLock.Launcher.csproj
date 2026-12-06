@@ -5,12 +5,19 @@
   </ItemGroup>
 
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>AppLock.Launcher</RootNamespace>
     <AssemblyName>AppLock.Launcher</AssemblyName>
+    <!--
+      IFEO 启动本程序时若为控制台子系统，会闪现黑色控制台窗口。
+      改为 Windows 子系统（无控制台），实现零闪烁。
+      错误信息通过 MessageBox 呈现（见 Program.cs）。
+    -->
+    <OutputType>WinExe</OutputType>
+    <!-- exe 文件图标：与托盘盾牌一致（tools/AppLock.IconGen 生成） -->
+    <ApplicationIcon>app.ico</ApplicationIcon>
   </PropertyGroup>
 
 </Project>

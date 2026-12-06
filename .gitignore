@@ -2,7 +2,7 @@
 bin/
 obj/
 publish/
-installer/output/
+dist/
 
 # ───────── Visual Studio / Rider ─────────
 .vs/
@@ -19,9 +19,6 @@ TestResults/
 *.coverage
 coverage*.json
 coverage*.xml
-
-# ───────── 参考项目（第三方源码，不纳入版本控制） ─────────
-reference/
 
 # ───────── 临时文件 ─────────
 *.tmp

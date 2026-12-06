@@ -1,5 +1,16 @@
+using AppLock.Core.Config;
+using AppLock.Core.Security;
+using AppLock.Core.SystemIntegration;
 using AppLock.Service;
 using Microsoft.Extensions.Hosting.WindowsServices;
+
+// ───────────────────────── 命令行模式 ─────────────────────────
+// 供 AppLock.UI（普通权限）与安装包（管理员）提权调用。
+// Service.exe 的清单声明了 requireAdministrator，因此由普通进程启动时会触发 UAC。
+if (args.Length > 0 && args[0].StartsWith("--", StringComparison.Ordinal))
+{
+    return RunCli(args);
+}
 
 var builder = Host.CreateApplicationBuilder(args);
 
@@ -13,3 +24,93 @@ builder.Services.AddHostedService<LockerWorker>();
 
 var host = builder.Build();
 host.Run();
+return 0;
+
+// ───────────────────────── CLI 实现 ─────────────────────────
+
+static int RunCli(string[] args)
+{
+    switch (args[0])
+    {
+        case "--install-service":
+        {
+            string exePath = Environment.ProcessPath ?? string.Empty;
+            var (ok, message) = ServiceInstaller.Install(exePath);
+            Console.WriteLine(message);
+            return ok ? 0 : 1;
+        }
+
+        case "--uninstall-service":
+        {
+            // 注意：本进程是独立启动的 CLI 进程（不是服务进程本身），
+            // 因此可以安全地 stop + delete。
+            var (ok, message) = ServiceInstaller.Uninstall();
+            Console.WriteLine(message);
+            return ok ? 0 : 1;
+        }
+
+        case "--start-service":
+        {
+            var (ok, message) = ServiceInstaller.Start();
+            Console.WriteLine(message);
+            return ok ? 0 : 1;
+        }
+
+        case "--stop-service":
+        {
+            var (ok, message) = ServiceInstaller.Stop();
+            Console.WriteLine(message);
+            return ok ? 0 : 1;
+        }
+
+        // 安装包卸载前校验卸载密码。
+        // 密码通过临时文件传入，避免命令行参数在进程列表中可见。
+        // 退出码：0 = 通过（或未设置密码），1 = 密码错误，2 = 参数/读取错误
+        case "--verify-uninstall-password-file":
+        {
+            if (args.Length < 2)
+            {
+                Console.Error.WriteLine("缺少密码文件路径。");
+                return 2;
+            }
+
+            string password;
+            try
+            {
+                password = File.ReadAllText(args[1], System.Text.Encoding.UTF8).Trim();
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"读取密码文件失败：{ex.Message}");
+                return 2;
+            }
+
+            var config = ConfigStore.Load();
+
+            // 未设置卸载密码 → 允许卸载
+            if (!config.HasUninstallPassword)
+                return 0;
+
+            return PasswordHasher.Verify(password, config.UninstallPasswordHash) ? 0 : 1;
+        }
+
+        // 供安装包判断是否需要弹出卸载密码框。
+        // 退出码：0 = 已设置卸载密码，1 = 未设置，2 = 读取失败
+        case "--has-uninstall-password":
+        {
+            try
+            {
+                var config = ConfigStore.Load();
+                return config.HasUninstallPassword ? 0 : 1;
+            }
+            catch
+            {
+                return 2;
+            }
+        }
+
+        default:
+            Console.Error.WriteLine($"未知参数：{args[0]}");
+            return 2;
+    }
+}

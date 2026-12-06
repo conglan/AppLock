@@ -4,6 +4,7 @@
 
 ## 文档
 
+- [使用指南（USAGE.md）](docs/USAGE.md) — 安装、配置、日常使用、故障排查
 - [项目计划（PLAN.md）](docs/PLAN.md) — 需求、架构、技术要点、里程碑、安全边界
 - [安全改造记录（SECURITY.md）](docs/SECURITY.md) — 相对参考项目的安全加固说明
 
@@ -18,6 +19,7 @@ AppLock/
 ├─ AppLock.slnx
 ├─ .gitignore
 ├─ docs/
+│  ├─ USAGE.md             # 使用指南（安装/配置/故障排查）
 │  ├─ PLAN.md              # 项目计划（含实现与设计差异说明）
 │  └─ SECURITY.md          # 安全改造记录
 ├─ src/

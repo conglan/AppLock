@@ -22,6 +22,18 @@ public static class ServiceClient
         await SendCommandAsync(IpcMessage.Encode(IpcCommands.Cancel, appKey), token);
     }
 
+    /// <summary>
+    /// 仅校验主密码，不产生解锁状态。
+    /// 用于「退出 UI」「关闭保护」等敏感操作前的身份确认。
+    /// 返回 SUCCESS / INVALID / LOCKED_OUT|秒数 / ERROR。
+    /// </summary>
+    public static async Task<string> VerifyPasswordAsync(string password, CancellationToken token = default)
+    {
+        return await SendCommandAsync(
+            IpcMessage.Encode(IpcCommands.VerifyPassword, IpcMessage.EncodePassword(password)),
+            token);
+    }
+
     /// <summary>推送配置到服务。</summary>
     public static async Task<string> UpdateConfigAsync(string json, CancellationToken token = default)
     {
@@ -108,6 +120,19 @@ public static class ServiceClient
     {
         return await SendCommandAsync(
             IpcMessage.Encode(IpcCommands.SetUninstallPassword,
+                IpcMessage.EncodePassword(newHash),
+                IpcMessage.EncodePassword(oldPassword)),
+            token);
+    }
+
+    /// <summary>
+    /// 设置独立退出密码。newHash 为空表示清除（回退为校验主密码）。
+    /// oldPassword 校验规则：已设退出密码则验退出密码，否则验主密码。
+    /// </summary>
+    public static async Task<string> SetExitPasswordAsync(string newHash, string oldPassword, CancellationToken token = default)
+    {
+        return await SendCommandAsync(
+            IpcMessage.Encode(IpcCommands.SetExitPassword,
                 IpcMessage.EncodePassword(newHash),
                 IpcMessage.EncodePassword(oldPassword)),
             token);

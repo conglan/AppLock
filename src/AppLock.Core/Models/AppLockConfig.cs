@@ -45,6 +45,18 @@ public sealed class AppLockConfig
     public string? UninstallPasswordHash { get; set; }
 
     /// <summary>
+    /// 退出密码哈希（Argon2id）。
+    /// 为空表示未设置独立退出密码，退出 AppLock 时回退为校验主密码。
+    /// </summary>
+    public string? ExitPasswordHash { get; set; }
+
+    /// <summary>
+    /// 是否已设置独立退出密码。
+    /// UI 通过 GET_CONFIG 拿不到哈希（服务端置 null），因此必须读此标志位。
+    /// </summary>
+    public bool ExitPasswordConfigured { get; set; }
+
+    /// <summary>
     /// 是否已设置卸载密码。
     /// 注意：UI 通过 GET_CONFIG 拿不到哈希（服务端置 null），
     /// 因此 UI 必须读这个标志位，而不是从 UninstallPasswordHash 推导。
@@ -62,6 +74,19 @@ public sealed class AppLockConfig
     public bool UseSecureDesktop { get; set; } = false;
 
     /// <summary>
+    /// 是否隐藏托盘图标。
+    ///
+    /// 用途：防止他人通过托盘菜单发现并操作 AppLock。
+    /// 隐藏后：
+    ///   · 托盘图标不显示，右键菜单不可用
+    ///   · 仍可通过开始菜单/桌面快捷方式打开设置
+    ///   · 密码框功能完全不受影响（由后台监听触发）
+    ///
+    /// 注意：隐藏托盘后「退出」入口也随之消失，只能通过任务管理器结束进程。
+    /// </summary>
+    public bool HideTrayIcon { get; set; } = false;
+
+    /// <summary>
     /// 是否已设置过主密码。
     /// 注意：UI 通过 GET_CONFIG 拿不到哈希（服务端置 null），
     /// 因此 UI 必须读 PasswordConfigured，而不是从 PasswordHash 推导。
@@ -73,4 +98,8 @@ public sealed class AppLockConfig
     /// <summary>是否已设置卸载密码（服务端内部使用）。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasUninstallPassword => !string.IsNullOrEmpty(UninstallPasswordHash);
+
+    /// <summary>是否已设置独立退出密码（服务端内部使用）。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasExitPassword => !string.IsNullOrEmpty(ExitPasswordHash);
 }

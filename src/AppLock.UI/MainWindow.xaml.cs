@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -37,6 +38,12 @@ public partial class MainWindow
     /// </summary>
     private bool _syncingToggles;
 
+    /// <summary>
+    /// 窗口已隐藏到托盘、界面资源已释放。
+    /// 再次显示时需要重新加载数据（见 OnIsVisibleChanged）。
+    /// </summary>
+    private bool _resourcesReleased;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -45,6 +52,7 @@ public partial class MainWindow
 
         Loaded += OnLoaded;
         Closing += OnClosing;
+        IsVisibleChanged += OnIsVisibleChanged;
     }
 
     /// <summary>关闭窗口时隐藏到托盘，而不是退出程序。</summary>
@@ -55,7 +63,90 @@ public partial class MainWindow
 
         e.Cancel = true;
         Hide();
+
+        // 隐藏后释放界面资源：图标位图、列表数据、日志行。
+        // 托盘常驻时这些数据没有意义，却会长期占用内存。
+        ReleaseUiResources();
     }
+
+    /// <summary>窗口重新显示时，若之前释放过资源则重新加载。</summary>
+    private async void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (IsVisible && _resourcesReleased)
+        {
+            _resourcesReleased = false;
+            await ReloadAfterShowAsync();
+        }
+    }
+
+    /// <summary>
+    /// 释放界面持有的内存。
+    ///
+    /// 主要释放对象：
+    ///   1. 每个受保护应用的图标 BitmapSource（每个约 100–300 KB）
+    ///   2. 应用列表 / 日志列表的 ObservableCollection 元素
+    ///   3. ListView 的 ItemsSource 引用
+    /// 最后把工作集归还给系统（页面被换出，需要时再按需换入）。
+    /// </summary>
+    private void ReleaseUiResources()
+    {
+        try
+        {
+            // 1. 释放图标位图（这是最大的单项占用）
+            foreach (var app in _config.ProtectedApps)
+                app.IconSource = null;
+
+            // 2. 清空列表数据
+            _apps.Clear();
+            _logs.Clear();
+
+            // 3. 断开 ListView 绑定，让可视化树释放容器
+            AppsListView.ItemsSource = null;
+            LogsListView.ItemsSource = null;
+
+            // 4. 强制回收 + 归还工作集
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+            TrimWorkingSet();
+
+            _resourcesReleased = true;
+        }
+        catch
+        {
+            // 释放失败不影响功能
+        }
+    }
+
+    /// <summary>窗口重新显示后恢复数据。</summary>
+    private async Task ReloadAfterShowAsync()
+    {
+        AppsListView.ItemsSource = _apps;
+        LogsListView.ItemsSource = _logs;
+
+        await LoadConfigAsync();
+        RefreshApps();
+        UpdateStatus();
+    }
+
+    /// <summary>
+    /// 把当前进程的工作集归还给系统。
+    /// 传 -1,-1 表示由系统决定裁剪量；页面被换出到页面文件，
+    /// 下次访问时按需换入，不影响功能。
+    /// </summary>
+    private static void TrimWorkingSet()
+    {
+        try
+        {
+            using var process = Process.GetCurrentProcess();
+            SetProcessWorkingSetSize(process.Handle, -1, -1);
+        }
+        catch
+        {
+            // 非关键操作
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr process, int minSize, int maxSize);
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
@@ -229,7 +320,13 @@ public partial class MainWindow
         UpdateStatus();
     }
 
-    /// <summary>从 exe 提取图标为 WPF ImageSource。</summary>
+    /// <summary>
+    /// 从 exe 提取图标为 WPF ImageSource。
+    ///
+    /// 关键：按显示尺寸（24×24）解码，而不是原始尺寸。
+    /// 系统图标常见 32/48/256 像素，256×256 的 32 位位图约 256 KB，
+    /// 几十个应用就会占用数 MB。按 24×24 解码后每个仅约 2 KB。
+    /// </summary>
     private static System.Windows.Media.ImageSource? LoadIcon(string exePath)
     {
         try
@@ -237,10 +334,23 @@ public partial class MainWindow
             using var icon = Services.IconFactory.ExtractAppIcon(exePath);
             if (icon == null) return null;
 
-            return System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
+            var bitmap = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
                 icon.Handle,
                 Int32Rect.Empty,
                 System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+
+            // 冻结：允许跨线程共享，且不参与变更通知，减少内存与 CPU 开销
+            bitmap.Freeze();
+
+            // 缩放到实际显示尺寸（ListView 中为 24×24）
+            var scaled = new System.Windows.Media.Imaging.TransformedBitmap(
+                bitmap,
+                new System.Windows.Media.ScaleTransform(
+                    24.0 / bitmap.PixelWidth,
+                    24.0 / bitmap.PixelHeight));
+            scaled.Freeze();
+
+            return scaled;
         }
         catch
         {
@@ -546,6 +656,7 @@ public partial class MainWindow
             StartupToggle.IsChecked = StartupManager.IsEnabled();
             IfeoToggle.IsChecked = _config.IfeoEnabled;
             SecureDesktopToggle.IsChecked = _config.UseSecureDesktop;
+            HideTrayToggle.IsChecked = _config.HideTrayIcon;
         }
         finally
         {
@@ -555,6 +666,10 @@ public partial class MainWindow
         UninstallPasswordStatusText.Text = _config.UninstallPasswordConfigured
             ? "已设置卸载密码"
             : "未设置（卸载无需密码）";
+
+        ExitPasswordStatusText.Text = _config.ExitPasswordConfigured
+            ? "已设置独立退出密码"
+            : "未设置（退出时验证主密码）";
     }
 
     private void InstallService_Click(object sender, RoutedEventArgs e)
@@ -567,7 +682,10 @@ public partial class MainWindow
             return;
         }
 
-        var (ok, message) = ServiceInstaller.Install(serviceExe);
+        // UI 以普通权限运行，安装服务需要管理员权限 → 通过 Service.exe 的 CLI 模式提权执行
+        // （Service.exe 清单声明 requireAdministrator，启动时会触发 UAC）
+        var (ok, message) = ElevationHelper.RunElevated(serviceExe, "--install-service");
+
         MessageBox.Show(message, "AppLock", MessageBoxButton.OK,
             ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
         RefreshSystemStatus();
@@ -610,7 +728,9 @@ public partial class MainWindow
 
     private void StartService_Click(object sender, RoutedEventArgs e)
     {
-        var (ok, message) = ServiceInstaller.Start();
+        string serviceExe = Path.Combine(AppContext.BaseDirectory, "AppLock.Service.exe");
+        var (ok, message) = ElevationHelper.RunElevated(serviceExe, "--start-service");
+
         MessageBox.Show(message, "AppLock", MessageBoxButton.OK,
             ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
         RefreshSystemStatus();
@@ -618,7 +738,9 @@ public partial class MainWindow
 
     private void StopService_Click(object sender, RoutedEventArgs e)
     {
-        var (ok, message) = ServiceInstaller.Stop();
+        string serviceExe = Path.Combine(AppContext.BaseDirectory, "AppLock.Service.exe");
+        var (ok, message) = ElevationHelper.RunElevated(serviceExe, "--stop-service");
+
         MessageBox.Show(message, "AppLock", MessageBoxButton.OK,
             ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
         RefreshSystemStatus();
@@ -637,6 +759,52 @@ public partial class MainWindow
             MessageBox.Show("设置开机自启失败。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
             StartupToggle.IsChecked = !enable;
         }
+    }
+
+    /// <summary>
+    /// 切换托盘图标可见性。
+    ///
+    /// 隐藏托盘图标可防止他人通过托盘菜单发现并操作 AppLock，
+    /// 但密码框功能不受影响（由后台 TriggerListener 触发）。
+    /// </summary>
+    private async void HideTrayToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _syncingToggles) return;
+
+        bool hide = HideTrayToggle.IsChecked == true;
+
+        if (hide)
+        {
+            var confirm = MessageBox.Show(
+                "隐藏托盘图标后：\n\n" +
+                "· 他人无法通过托盘菜单发现或操作 AppLock\n" +
+                "· 托盘「退出」入口也会消失，只能通过任务管理器结束进程\n" +
+                "· 密码框功能不受影响\n\n" +
+                "确定要隐藏吗？",
+                "AppLock · 风险确认",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+
+            if (confirm != MessageBoxResult.Yes)
+            {
+                HideTrayToggle.IsChecked = false;
+                return;
+            }
+        }
+
+        _config.HideTrayIcon = hide;
+
+        bool pushed = await PushConfigAsync();
+        if (!pushed)
+        {
+            HideTrayToggle.IsChecked = !hide;
+            _config.HideTrayIcon = !hide;
+            MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        // 立即应用（无需重启）
+        if (Application.Current is App app)
+            app.SetTrayIconVisible(!hide);
     }
 
     private async void IfeoToggle_Changed(object sender, RoutedEventArgs e)
@@ -698,12 +866,74 @@ public partial class MainWindow
         }
     }
 
+    /// <summary>
+    /// 设置独立退出密码。
+    /// 旧密码校验规则（服务端）：已设退出密码则验退出密码，否则验主密码。
+    /// </summary>
+    private async void SetExitPassword_Click(object sender, RoutedEventArgs e)
+    {
+        bool requireOld = _config.ExitPasswordConfigured || _config.PasswordConfigured;
+
+        var dialog = new Views.ChangePasswordWindow(requireOld);
+        if (dialog.ShowDialog() != true) return;
+
+        string hash = PasswordHasher.Hash(dialog.NewPassword);
+        string response = await ServiceClient.SetExitPasswordAsync(hash, dialog.OldPassword);
+
+        if (response == IpcResponses.Success)
+        {
+            _config.ExitPasswordConfigured = true;
+            RefreshSystemStatus();
+            MessageBox.Show("退出密码已设置。托盘「退出」将验证此密码。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else if (response == IpcResponses.Invalid)
+        {
+            MessageBox.Show("当前密码不正确。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    /// <summary>清除独立退出密码，回退为校验主密码。</summary>
+    private async void ClearExitPassword_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_config.ExitPasswordConfigured)
+        {
+            MessageBox.Show("当前未设置独立退出密码（退出时验证主密码）。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var verify = new Views.VerifyPasswordWindow("请输入当前退出密码以清除");
+        if (verify.ShowDialog() != true) return;
+
+        string response = await ServiceClient.SetExitPasswordAsync(string.Empty, verify.Password);
+
+        if (response == IpcResponses.Success)
+        {
+            _config.ExitPasswordConfigured = false;
+            RefreshSystemStatus();
+            MessageBox.Show("独立退出密码已清除，退出时将验证主密码。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else if (response == IpcResponses.Invalid)
+        {
+            MessageBox.Show("当前退出密码不正确。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
     private async void SecureDesktopToggle_Changed(object sender, RoutedEventArgs e)
     {
         if (!IsLoaded || _syncingToggles) return;
 
         bool enable = SecureDesktopToggle.IsChecked == true;
-
         // 开启时二次确认，避免误触导致黑屏风险
         if (enable)
         {

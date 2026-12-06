@@ -9,6 +9,8 @@
     <AssemblyName>AppLock.Service</AssemblyName>
     <OutputType>Exe</OutputType>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- exe 文件图标：与托盘盾牌一致（tools/AppLock.IconGen 生成） -->
+    <ApplicationIcon>app.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

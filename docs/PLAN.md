@@ -977,3 +977,287 @@ UI 回退 ConfigStore.Load() → 普通权限被 ACL 拒绝 → 静默返回默�
 自测：41 项断言全部通过
 ```
 
+---
+
+### 7.1.12 第十轮修复（2026-12-06 19:00+）
+
+> 本轮聚焦「安装后实际不可用」的链路断点。
+
+#### 🔴 ① UI 无提权却直接调用 sc.exe
+
+**缺陷**：`AppLock.UI` 以普通用户权限运行（密码框必须对普通用户可用），
+但「安装服务 / 启动 / 停止」按钮直接调用 `ServiceInstaller`，内部执行 `sc.exe`。
+普通权限下必然失败（`Access is denied`），且错误信息被吞掉。
+
+**修复**：
+- 新增 `ElevationHelper`：`Process.Start` + `Verb = "runas"` 触发 UAC
+- 新增 `AppLock.Service.exe` 命令行模式：`--install-service` / `--start-service` /
+  `--stop-service` / `--uninstall-service` / `--verify-uninstall-password-file`
+- UI 改为调用 `ElevationHelper.RunElevated(serviceExe, "--install-service")`
+- 用户取消 UAC（错误码 1223）时给出明确提示，而非静默失败
+
+#### 🔴 ② 服务卸载会「杀死自己」，导致服务残留
+
+**缺陷链**：
+```
+UI 发 UNINSTALL_SERVICE → 服务校验密码通过
+    ↓
+服务进程内调用 ServiceInstaller.Uninstall()
+    ↓
+执行 sc stop AppLock  ← 停止的正是自己
+    ↓
+进程立即终止，后续 sc delete 永远执行不到
+    ↓
+服务残留，无法重新安装（提示「服务已安装」）
+```
+
+**修复**：改为启动独立的 `cmd.exe` 进程，延迟 2 秒后依次执行 `stop` + `delete`，
+此时服务进程已退出，删除可正常完成。
+
+#### 🔴 ③ 安装包的卸载密码校验是假的
+
+**缺陷**：`AppLock.iss` 的 `InitializeUninstall` 只检查 `PasswordEdit.Text <> ''`，
+注释里写着「实际校验由 AppLock.UI 的卸载流程完成」——但安装包卸载根本不经过 UI。
+**任何人输入任意非空字符串即可卸载**。
+
+**修复**：
+- `AppLock.Service.exe` 新增 `--verify-uninstall-password-file <path>`
+- 密码写入临时文件传递（避免命令行参数在进程列表中可见）
+- 安装包调用该命令，退出码 0 = 通过，1 = 密码错误
+- 校验完成后立即删除临时文件
+
+#### 🟠 ④ Launcher 是控制台程序，IFEO 启动时闪现黑窗
+
+**缺陷**：`AppLock.Launcher` 的 `OutputType` 为 `Exe`（控制台子系统）。
+IFEO 每次启动受保护应用都会先运行它 → **每次都有黑色控制台窗口一闪而过**，
+与「零闪烁拦截」的设计目标直接矛盾。
+
+**修复**：
+- `OutputType` 改为 `WinExe`（Windows 子系统，无控制台）
+- 错误输出从 `Console.Error.WriteLine` 改为 Win32 `MessageBox`
+- 正常路径（PENDING / SUCCESS）完全静默，无任何窗口
+
+**验证结果**：
+```
+编译：10 个项目，0 错误 0 警告
+自测：41 项断言全部通过
+```
+
+---
+
+### 7.1.13 内存优化（2026-12-06 20:00+）
+
+> 实测发现 UI 常驻内存偏高（187 MB），做针对性优化。
+
+#### 优化前实测
+
+| 进程 | 工作集 | 私有内存 |
+|---|---|---|
+| AppLock.Service | 40 MB | 10 MB |
+| AppLock.UI | 187 MB | 101 MB |
+
+#### 三项优化
+
+**① 图标按显示尺寸解码**
+
+原实现用 `BitmapSizeOptions.FromEmptyOptions()` 保留原始尺寸。
+系统图标常见 32/48/**256** 像素，256×256 的 32 位位图约 **256 KB**，
+几十个应用就是数 MB。
+
+改为缩放到实际显示尺寸（24×24，约 2 KB）并 `Freeze()`：
+
+```csharp
+var scaled = new TransformedBitmap(bitmap,
+    new ScaleTransform(24.0 / bitmap.PixelWidth, 24.0 / bitmap.PixelHeight));
+scaled.Freeze();
+```
+
+**② 隐藏到托盘时释放界面资源**
+
+原实现 `Hide()` 后所有图标位图、列表数据、可视化树容器全部常驻内存。
+新增 `ReleaseUiResources()`：
+
+| 释放对象 | 说明 |
+|---|---|
+| `app.IconSource = null` | 图标位图（最大单项） |
+| `_apps.Clear()` / `_logs.Clear()` | 列表数据 |
+| `ItemsSource = null` | 断开绑定，让容器被回收 |
+| `GC.Collect` + `SetProcessWorkingSetSize(-1,-1)` | 归还工作集给系统 |
+
+窗口重新显示时由 `IsVisibleChanged` 触发 `ReloadAfterShowAsync()` 重新加载。
+
+**③ 日志列表按需加载**
+
+原实现每次 `OnLoaded` 都拉 300 条日志。改为仅在切到「审计日志」页时加载。
+
+#### 优化后实测
+
+| 场景 | 优化前 | 优化后 | 降幅 |
+|---|---|---|---|
+| UI 启动（0 应用） | 187 MB | **151 MB** | −19% |
+| UI 启动（6 应用） | — | 166 MB | — |
+| **关闭到托盘** | 187 MB | **33 MB** | **−82%** |
+| 重新打开窗口 | — | 69 MB | — |
+
+> 托盘常驻是绝大多数时间的状态，33 MB 是实际长期占用。
+> 重新打开后 69 MB 低于首次启动的 151 MB，因为部分页面尚未访问。
+
+**验证结果**：
+```
+编译：10 个项目，0 错误 0 警告
+自测：41 项断言全部通过
+重新打开：窗口标题正常，单实例生效（进程数仍为 1）
+```
+
+---
+
+### 7.1.14 安装包与绿色版交付（2026-12-06 21:00+）
+
+#### 绿色版
+
+新增 `installer\publish-portable.ps1`，输出 `dist\AppLock-Portable\`（9.2 MB）。
+
+**关键代码改动**：`TriggerListener` 原来只接受 Session 0 的服务连接，
+绿色版服务运行在 Session 1，会导致密码框永远不弹。改为：
+
+| 判定条件 | 说明 |
+|---|---|
+| 进程名 = `AppLock.Service` | 基础校验 |
+| SessionId = 0 | 安装版（SYSTEM 服务） |
+| 与 UI 同目录 | 绿色版（管理员进程） |
+
+管道 ACL 从「仅 SYSTEM」改为「SYSTEM + Administrators」。
+
+**实测**：服务 Session 1 启动、UI 连接被接受、notepad 被拦截、非法客户端 `IPC_REJECTED`。
+
+#### 安装包
+
+新增 `installer\build-setup.ps1` 一键构建（自动定位或通过 NuGet 获取 ISCC）。
+
+**修复的 5 个安装脚本缺陷**：
+
+| # | 问题 | 后果 | 修复 |
+|---|---|---|---|
+| 1 | `[Files]` 的 `Source` 用 `publish\` | 相对 `.iss` 所在目录解析，找不到文件 | 改为 `..\publish\` |
+| 2 | `[Run]` 用 `sc create` | 服务已存在时返回非 0，**安装中断** | 改调 `Service.exe --install-service`（幂等） |
+| 3 | `ServiceInstaller.Install` 遇已安装直接失败 | 覆盖安装/升级失败 | 改为先 stop+delete 再 create |
+| 4 | `[UninstallDelete]` 删除 `{commonappdata}\AppLock` | **卸载会清空用户密码** | 移除，只清理程序目录 |
+| 5 | `[Code]` 用 Pascal 解析 JSON 提取哈希 | 类型不匹配编译失败；且只做非空校验 | 改为调用 `--has-uninstall-password` / `--verify-uninstall-password-file` |
+
+**新增 CLI 命令**（`AppLock.Service.exe`）：
+
+| 命令 | 用途 |
+|---|---|
+| `--install-service` | 安装服务（幂等，含 DACL 加固） |
+| `--uninstall-service` | 卸载服务 |
+| `--start-service` / `--stop-service` | 启停服务 |
+| `--has-uninstall-password` | 退出码 0=已设置，1=未设置 |
+| `--verify-uninstall-password-file <path>` | 退出码 0=正确，1=错误 |
+
+**实测结果**：
+```
+安装：ExitCode 0，服务 Running，LocalSystem，SessionId 0
+拦截：notepad 被拦截，审计日志 BLOCKED
+UI：正常启动，无 IPC_REJECTED
+卸载：服务删除 ✓，程序目录清理 ✓，配置目录保留 ✓
+安装包大小：4.28 MB
+```
+
+---
+
+### 7.1.15 托盘退出验证与托盘隐藏（2026-12-06 22:00+）
+
+> 用户反馈：托盘「退出」无需密码即可直接退出。
+
+#### 🔴 ① 托盘退出无任何验证
+
+**缺陷**：`ExitApplication()` 直接 `Shutdown()`，无密码校验。
+
+**实际影响**（不是绕过保护，但仍是真实问题）：
+
+| 后果 | 说明 |
+|---|---|
+| 用户被自己锁死 | 退出 UI 后受保护应用被拦截时无人弹密码框，**无法解锁** |
+| 拒绝服务 | 任何人可反复退出 UI 骚扰用户 |
+
+**修复**：
+- 新增 `VERIFY_PASSWORD` IPC 命令：仅校验密码，**不写入解锁缓存**
+- 与解锁共用同一套失败锁定（`AttemptThrottle`），防止绕过冷却期暴力猜测
+- 托盘「退出」改为 `ExitApplicationAsync()`：先弹密码框 → 服务端 Argon2id 校验 → 通过才退出
+- 未设置密码时直接退出（此时保护本身也不生效）
+
+#### 🟠 ② 新增「隐藏托盘图标」功能
+
+**需求**：不想让别人通过托盘发现 AppLock。
+
+**实现**：
+- 配置项 `AppLockConfig.HideTrayIcon`
+- 「系统集成」页新增开关（开启时二次确认，提示「退出入口也会消失」）
+- `App.SetTrayIconVisible(bool)` 立即生效，无需重启
+- 启动时异步读取配置并应用
+
+**隐藏后的行为**：
+
+| 项目 | 状态 |
+|---|---|
+| 托盘图标 | 不显示 |
+| 托盘右键菜单 | 不可用 |
+| 密码框功能 | 不受影响（由 `TriggerListener` 后台触发） |
+| 打开设置 | 仍可通过开始菜单/桌面快捷方式 |
+| 退出程序 | 只能通过任务管理器 |
+
+**验证结果**：
+```
+编译：10 个项目，0 错误 0 警告
+自测：41 项断言全部通过
+HideTrayIcon=true 时 UI 启动正常，托盘图标隐藏
+```
+
+---
+
+### 7.1.16 退出崩溃修复与独立退出密码（2026-12-06 23:00+）
+
+#### 🔴 ① 退出时报「The CancellationTokenSource has been disposed」
+
+**缺陷链**：
+```
+托盘「退出」→ ExitApplication() 调用 _listener.Dispose() / _guard.Dispose()
+    ↓
+Dispose 内部 _cts.Cancel() + _cts.Dispose()
+    ↓
+Shutdown() 触发 OnExit → 再次调用 Dispose()
+    ↓
+对已释放的 CTS 调 Cancel() → ObjectDisposedException
+```
+
+**修复（三层）**：
+1. `TriggerListener.Dispose` / `SingleInstanceGuard.Dispose` 改为**幂等**（`_disposed` 标志 + try-catch）
+2. `App.ExitApplication` 不再释放资源，统一由 `OnExit` 负责（消除重复释放根源）
+3. 后台监听循环捕获 `ObjectDisposedException` 静默退出（CTS 释放后访问 token 也会抛）
+
+#### 🟠 ② 新增独立退出密码
+
+**需求**：用户希望退出密码与应用主密码不同。
+
+**实现**：
+- 配置项 `ExitPasswordHash` / `ExitPasswordConfigured`（DPAPI 加密 + HMAC 签名，与主密码同等待遇）
+- 新增 `SET_EXIT_PASSWORD` IPC 命令；`newHash` 为空表示清除（回退主密码）
+- 旧密码校验规则：已设退出密码则验退出密码，否则验主密码
+- `VERIFY_PASSWORD` 优先校验退出密码，未设置时回退主密码
+- 「系统集成」页新增「退出保护」卡片：设置 / 清除按钮 + 状态文本
+- 退出密码框提示文案随是否设置独立密码变化
+
+**密码体系**：
+
+| 密码 | 用途 | 默认 |
+|---|---|---|
+| 主密码 | 打开受保护应用 | 必填 |
+| 退出密码 | 托盘「退出」 | 可选，默认用主密码 |
+| 卸载密码 | 卸载程序 | 可选 |
+
+**验证结果**：
+```
+编译：10 个项目，0 错误 0 警告
+自测：41 项断言全部通过
+```
+

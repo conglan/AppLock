@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using AppLock.Core.Ipc;
 using AppLock.Core.SystemIntegration;
@@ -13,10 +14,13 @@ using AppLock.Core.SystemIntegration;
 //   reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\WeChat.exe" /v Debugger /t REG_SZ /d "\"C:\Program Files\AppLock\AppLock.Launcher.exe\"" /f
 //
 // 注意：IFEO 按文件名匹配，改名即可绕过，因此必须配合服务的进程轮询兜底。
+//
+// 本程序为 WinExe（无控制台），避免 IFEO 启动时闪现黑窗；
+// 错误信息通过 MessageBox 呈现。
 
 if (args.Length == 0)
 {
-    Console.Error.WriteLine("用法：AppLock.Launcher.exe <目标程序路径> [参数...]");
+    ShowError("用法：AppLock.Launcher.exe <目标程序路径> [参数...]");
     return 2;
 }
 
@@ -25,7 +29,7 @@ string[] targetArgs = args.Skip(1).ToArray();
 
 if (!File.Exists(targetPath))
 {
-    Console.Error.WriteLine($"找不到目标程序：{targetPath}");
+    ShowError($"找不到目标程序：{targetPath}");
     return 3;
 }
 
@@ -46,7 +50,7 @@ if (pending)
 
 if (!approved)
 {
-    Console.Error.WriteLine("认证未通过，已取消启动。");
+    ShowError("认证未通过，已取消启动。");
     return 1;
 }
 
@@ -58,8 +62,24 @@ string launchResponse = await RequestLaunchAsync(targetPath);
 if (launchResponse == IpcResponses.Success)
     return 0;
 
-Console.Error.WriteLine("启动失败：服务未能启动目标程序。");
+ShowError("启动失败：服务未能启动目标程序。");
 return 4;
+
+static void ShowError(string message)
+{
+    try
+    {
+        // 用 Win32 MessageBox（本程序为 WinExe，无控制台，也不引用 WPF）
+        NativeMessageBox(IntPtr.Zero, message, "AppLock", 0x00000030 /* MB_ICONWARNING */);
+    }
+    catch
+    {
+        // 无交互桌面时忽略
+    }
+}
+
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+static extern int NativeMessageBox(IntPtr hWnd, string text, string caption, uint type);
 
 static async Task<string> RequestLaunchAsync(string targetPath)
 {
