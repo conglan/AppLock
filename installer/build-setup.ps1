@@ -6,7 +6,7 @@
 # 流程：
 #   1. 发布三个项目到 publish\
 #   2. 定位 ISCC.exe（优先系统安装，其次 NuGet 包 Tools.InnoSetup）
-#   3. 编译 installer\AppLock.iss
+#   3. 编译 installer\AppLock.iss（用 -Version 覆盖 AppLock.iss 中的 AppVersion）
 #
 # 输出：installer\output\AppLock-Setup-<版本>.exe
 
@@ -104,13 +104,14 @@ Write-Host "  ISCC: $iscc" -ForegroundColor Green
 Write-Host "`n=== 3. 编译安装包 ===" -ForegroundColor Cyan
 
 $issPath = Join-Path $PSScriptRoot "AppLock.iss"
+Write-Host "  版本号：$Version" -ForegroundColor Green
 
 # ISCC 会把警告写到 stderr，PowerShell 5.1 在 $ErrorActionPreference=Stop 下
 # 会把它当成终止错误。这里临时放宽，改为检查退出码。
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-    & $iscc $issPath 2>&1 | ForEach-Object { Write-Host "  $_" }
+    & $iscc $issPath "/DAppVersion=$Version" 2>&1 | ForEach-Object { Write-Host "  $_" }
     $isccExit = $LASTEXITCODE
 }
 finally {

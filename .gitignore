@@ -4,6 +4,11 @@ obj/
 publish/
 dist/
 
+# ───────── 本地产物（发布由 GitHub Actions 生成）─────────
+installer/output/
+AppLock-*-portable-x64.zip
+SHA256SUMS.txt
+
 # ───────── Visual Studio / Rider ─────────
 .vs/
 .idea/

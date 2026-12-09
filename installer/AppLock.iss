@@ -11,7 +11,10 @@
 ;   dotnet publish src/AppLock.Launcher -c Release -r win-x64 --self-contained false -o publish/launcher
 
 #define AppName "AppLock"
-#define AppVersion "1.0.0"
+; 版本号可由命令行覆盖：iscc /DAppVersion=1.2.0 installer\AppLock.iss
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
 #define AppPublisher "AppLock"
 #define ServiceExe "AppLock.Service.exe"
 #define UiExe "AppLock.UI.exe"

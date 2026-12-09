@@ -100,12 +100,43 @@ sc.exe start AppLock
 
 ## 打包发布
 
+### 发布到 GitHub Releases（推荐）
+
+仓库已配置流水线 [.github/workflows/release.yml](.github/workflows/release.yml)，推一个 tag 即自动构建并创建 Release：
+
 ```powershell
-# 1. 生成发布文件
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+流水线会在 `windows-latest` 上依次执行：核心逻辑自测 → 发布三个项目 → 编译 Inno Setup 安装包 → 打包自包含绿色版 → 生成 SHA256 校验和 → 创建 Release 并上传附件。
+
+也可以在 GitHub 页面手动触发：**Actions → Release → Run workflow**，填写版本号（如 `1.2.0`），可勾选「创建为草稿」。
+
+每次 Release 包含：
+
+| 文件 | 说明 |
+|---|---|
+| `AppLock-Setup-<版本>.exe` | 安装版（框架依赖，目标机器需 .NET 8 Desktop Runtime） |
+| `AppLock-<版本>-portable-x64.zip` | 绿色版（自包含运行时，解压即用） |
+| `SHA256SUMS.txt` | 两个附件的 SHA-256 校验和 |
+
+版本号格式：`v1.2.3`（正式）或 `v1.2.3-rc.1`（含 `-` 会自动标记为预发布）。版本号会通过 `iscc /DAppVersion=` 传给 `AppLock.iss`，无需手改脚本。
+
+### 本地手工打包
+
+```powershell
+# 1. 生成发布文件（框架依赖）
 .\installer\publish.ps1
 
 # 2. 用 Inno Setup 编译安装包
 iscc installer\AppLock.iss
+
+# 或者一键：发布 + 定位 ISCC + 编译安装包
+.\installer\build-setup.ps1 -Version 1.0.0
+
+# 绿色版（加 -SelfContained 内置 .NET 运行时）
+.\installer\publish-portable.ps1 -SelfContained
 ```
 
 ## 测试

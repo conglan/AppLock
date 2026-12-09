@@ -1,0 +1,160 @@
+# AppLock 发布流水线
+#
+# 触发方式：
+#   1. 推送 tag：git tag v1.0.0 && git push origin v1.0.0
+#   2. 手动触发：Actions → Release → Run workflow（填写版本号，可选草稿）
+#
+# 产物：
+#   - AppLock-Setup-<版本>.exe          Inno Setup 安装包（框架依赖，需 .NET 8 Desktop Runtime）
+#   - AppLock-<版本>-portable-x64.zip   绿色版（自包含运行时，解压即用）
+#   - SHA256SUMS.txt                    校验和
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（不含 v 前缀，例如 1.2.0）"
+        required: true
+        default: "1.0.0"
+      draft:
+        description: "创建为草稿（不公开）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 解析版本号
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $raw = "${{ inputs.version }}"
+          } else {
+            $raw = "${{ github.ref_name }}"
+          }
+
+          $v = $raw.Trim().TrimStart('v', 'V')
+          if ($v -notmatch '^\d+\.\d+\.\d+([-.][0-9A-Za-z.\-]+)?$') {
+            throw "版本号格式无效：'$raw'（应形如 1.0.0 或 1.0.0-rc.1）"
+          }
+
+          $isPre = $v.Contains('-')
+          "version=$v"       >> $env:GITHUB_OUTPUT
+          "tag=v$v"          >> $env:GITHUB_OUTPUT
+          "prerelease=$($isPre.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "版本：$v（预发布：$isPre）"
+
+      - name: 安装 .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: 核心逻辑自测
+        shell: pwsh
+        run: dotnet run --project tests/AppLock.SelfTest -c Release
+
+      - name: 确保 Inno Setup 编译器可用
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
+            "C:\Program Files\Inno Setup 7\ISCC.exe"
+          )
+          if (-not ($candidates | Where-Object { Test-Path $_ })) {
+            Write-Host "未预装 Inno Setup，尝试通过 Chocolatey 安装..."
+            choco install innosetup --no-progress -y
+          }
+
+      - name: 构建安装包（Inno Setup）
+        shell: pwsh
+        run: .\installer\build-setup.ps1 -Version ${{ steps.ver.outputs.version }}
+
+      - name: 构建绿色版并压缩
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+
+          .\installer\publish-portable.ps1 -SelfContained
+          if (-not (Test-Path "dist\AppLock-Portable")) { throw "绿色版输出目录不存在" }
+
+          $zip = "AppLock-$ver-portable-x64.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "dist\AppLock-Portable" -DestinationPath $zip -CompressionLevel Optimal
+          Write-Host "已生成 $zip（$([math]::Round((Get-Item $zip).Length / 1MB, 1)) MB）"
+
+      - name: 生成 SHA256 校验和
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $files = @(
+            "installer\output\AppLock-Setup-$ver.exe",
+            "AppLock-$ver-portable-x64.zip"
+          )
+
+          $lines = foreach ($f in $files) {
+            if (Test-Path $f) {
+              $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+              "$hash  $(Split-Path $f -Leaf)"
+            }
+          }
+          $lines | Set-Content -Path "SHA256SUMS.txt" -Encoding utf8
+          Get-Content "SHA256SUMS.txt" | ForEach-Object { Write-Host $_ }
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: AppLock ${{ steps.ver.outputs.version }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          prerelease: ${{ steps.ver.outputs.prerelease }}
+          fail_on_unmatched_files: true
+          body: |
+            ## AppLock ${{ steps.ver.outputs.version }}
+
+            Windows 应用锁：为指定程序增加独立的二次认证（Argon2id 密码哈希 + 进程拦截）。
+
+            ### 下载
+
+            | 文件 | 说明 |
+            |---|---|
+            | `AppLock-Setup-*.exe` | 安装版，自动注册 Windows 服务、创建开始菜单项。**需先安装 [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)** |
+            | `AppLock-*-portable-x64.zip` | 绿色版，已内置 .NET 运行时，解压后双击「启动.bat」即可（会请求管理员权限） |
+            | `SHA256SUMS.txt` | 文件校验和，可用 `Get-FileHash` 核对 |
+
+            ### 安装版注意事项
+
+            - 安装需管理员权限，会注册 `AppLock` 服务
+            - 安装时可勾选「启用预启动拦截（IFEO）」，实现零闪烁拦截
+            - 卸载时若已设置卸载密码，需要输入密码才能继续
+            - 程序未做代码签名，SmartScreen 可能提示「未知发布者」，选择「更多信息 → 仍要运行」
+
+            ### 系统要求
+
+            Windows 10 / 11 x64
+
+            ### 安全边界
+
+            本工具防护「懂技术但非管理员」的用户。持有本地管理员权限者可绕过任何用户态方案；
+            建议配合：日常账户降权 + 独立管理员账户 + BitLocker。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
