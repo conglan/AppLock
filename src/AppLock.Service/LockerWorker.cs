@@ -171,8 +171,9 @@ public sealed class LockerWorker : BackgroundService
             void OnChanged(object s, FileSystemEventArgs e)
             {
                 Thread.Sleep(300);
+                // 只重新加载配置，**不清**解锁状态与已放行进程：
+                // 用户只是在改应用列表/开关，正在运行的受保护应用不应因此被重新判定后杀掉。
                 ReloadConfig();
-                ClearAllCaches();
             }
 
             _configWatcher.Changed += OnChanged;
@@ -185,11 +186,17 @@ public sealed class LockerWorker : BackgroundService
         }
     }
 
-    private void ClearAllCaches()
+    /// <summary>
+    /// 清空「解锁状态」：密码验证的有效期、等待中的密码框。
+    ///
+    /// 注意：**不清** _approvedPids / _scannedPids。
+    /// 这两个集合记录的是「该进程已被处理过」的事实（已放行 / 已扫描）。
+    /// 一旦清掉，下一轮轮询会把正在运行的应用当成新进程重新判定，
+    /// 在解锁缓存也被清空的情况下会直接把它杀掉——多进程应用表现为「用着用着突然退出」。
+    /// </summary>
+    private void ClearUnlockState()
     {
         _unlockCache.Clear();
-        _approvedPids.Clear();
-        _scannedPids.Clear();
         _activePrompts.Clear();
     }
 
@@ -205,8 +212,8 @@ public sealed class LockerWorker : BackgroundService
 
             if (isLocked && !wasLocked)
             {
-                _logger.LogInformation("检测到 Windows 会话锁定，清空所有解锁缓存。");
-                ClearAllCaches();
+                _logger.LogInformation("检测到 Windows 会话锁定，清空解锁状态。");
+                ClearUnlockState();
 
                 // 注意：这里**不能**调用 _throttle.RecordSuccess()。
                 // 会话锁定是用户可主动触发的操作（Win+L），若在此清零失败计数，
@@ -510,6 +517,16 @@ public sealed class LockerWorker : BackgroundService
             return;
         }
 
+        // 规则是在该进程启动之后才添加的：不追溯已运行的实例。
+        // 否则用户把正在使用的应用加入保护列表时，会立即被整树杀掉（表现为应用突然退出）。
+        // 重启该应用后按正常流程拦截。
+        if (StartedBeforeRule(p, rule))
+        {
+            _approvedPids.TryAdd(p.Id, appKey);
+            _logger.LogInformation("{App} 已在保护规则添加前运行，本次放行（重启后生效）。", appKey);
+            return;
+        }
+
         // 时段不放宽启动限制：命中时段仍需首次密码验证，
         // 验证后由 HandleUnlockAsync 把有效期延长到时段结束（见上方的解锁缓存判定）。
 
@@ -534,6 +551,21 @@ public sealed class LockerWorker : BackgroundService
             AuditLog.Write("BLOCKED", appKey, $"路径：{targetPath}");
 
         TriggerPasswordPrompt(appKey, targetPath);
+    }
+
+    /// <summary>进程是否在保护规则加入之前就已启动（不追溯杀已运行实例）。</summary>
+    private static bool StartedBeforeRule(Process p, ProtectedApp rule)
+    {
+        try
+        {
+            if (rule.AddedAt == default) return false;
+            return p.StartTime < rule.AddedAt.LocalDateTime;
+        }
+        catch
+        {
+            // 取不到启动时间（权限不足/进程已退出）时按新进程处理
+            return false;
+        }
     }
 
     private void TryKill(Process p, string appKey, string reason)
@@ -997,8 +1029,8 @@ public sealed class LockerWorker : BackgroundService
         ConfigStore.Save(updated);
         _config = updated;
 
-        // 主密码变更后清空解锁缓存（旧解锁状态失效）
-        if (!isUninstall) ClearAllCaches();
+        // 主密码变更后解锁状态失效（需要重新验证）；已运行的应用不受影响
+        if (!isUninstall) ClearUnlockState();
 
         _logger.LogInformation("{Kind}密码已更新。", isUninstall ? "卸载" : "主");
         if (updated.AuditLoggingEnabled)
@@ -1484,7 +1516,9 @@ public sealed class LockerWorker : BackgroundService
 
                 ConfigStore.Save(newConfig);
                 _config = newConfig;
-                ClearAllCaches();
+
+                // 配置变更不影响已验证的解锁状态：清空会让正在运行的应用
+                // 在下一轮轮询中被当成新进程杀掉（表现为应用突然退出）。
 
                 // 应用列表可能变化：若已启用 IFEO，立即补齐/清理注册项
                 SyncIfeoIfEnabled();
