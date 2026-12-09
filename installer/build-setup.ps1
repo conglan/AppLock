@@ -5,7 +5,7 @@
 #
 # 流程：
 #   1. 发布三个项目到 publish\
-#   2. 定位 ISCC.exe（优先系统安装，其次 NuGet 包 Tools.InnoSetup）
+#   2. 定位 ISCC.exe（优先系统安装，但缺中文语言包时回退到 NuGet 包 Tools.InnoSetup）
 #   3. 编译 installer\AppLock.iss（用 -Version 覆盖 AppLock.iss 中的 AppVersion）
 #
 # 输出：installer\output\AppLock-Setup-<版本>.exe
@@ -37,6 +37,18 @@ $systemPaths = @(
 )
 foreach ($p in $systemPaths) {
     if (Test-Path $p) { $iscc = $p; break }
+}
+
+# 2.1.1 部分环境（如 GitHub Actions runner 预装的英文版）不带中文语言包，
+#       而 AppLock.iss 使用了 compiler:Languages\ChineseSimplified.isl，
+#       缺文件会让 ISCC 直接报 "Couldn't open include file" 并退出，
+#       因此这里提前探测，缺失则回退到自带语言包的 NuGet 版本。
+if ($iscc) {
+    $islPath = Join-Path (Split-Path $iscc -Parent) "Languages\ChineseSimplified.isl"
+    if (-not (Test-Path $islPath)) {
+        Write-Host "  系统 Inno Setup 缺少 Languages\ChineseSimplified.isl，改用 NuGet 版本" -ForegroundColor Yellow
+        $iscc = $null
+    }
 }
 
 # 2.2 NuGet 包 Tools.InnoSetup（无需联网安装 Inno Setup）
@@ -74,7 +86,12 @@ if (-not $iscc) {
 
     Push-Location $toolDir
     try {
-        dotnet restore 2>&1 | Out-Null
+        # dotnet 的警告会写到 stderr，这里不按错误处理，只看退出码
+        $restoreOutput = & dotnet restore 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $restoreOutput | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            throw "NuGet 包 Tools.InnoSetup 下载失败（dotnet restore 退出码 $LASTEXITCODE）"
+        }
     }
     finally {
         Pop-Location
