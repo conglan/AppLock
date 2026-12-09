@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using AppLock.Core.Apps;
 using AppLock.Core.Config;
 using AppLock.Core.Ipc;
@@ -53,6 +54,39 @@ public partial class MainWindow
         Loaded += OnLoaded;
         Closing += OnClosing;
         IsVisibleChanged += OnIsVisibleChanged;
+
+        // 垂直滚动条会占用视图宽度：出现/消失时同步表头右边距，否则固定列会错位
+        AppsListView.AddHandler(ScrollViewer.ScrollChangedEvent,
+            new ScrollChangedEventHandler((_, _) => UpdateAppsHeaderMargin()));
+    }
+
+    /// <summary>
+    /// 让表头右侧与行内容的实际右边界对齐。
+    /// 行内容 = ListView 内边距 8 + 行内 Grid 边距 8 = 16；
+    /// 出现垂直滚动条时行宽再减一个滚动条宽度，表头需同步补上。
+    /// </summary>
+    private void UpdateAppsHeaderMargin()
+    {
+        double reserved = 0;
+        if (FindDescendant<ScrollViewer>(AppsListView) is { } sv &&
+            sv.ComputedVerticalScrollBarVisibility == Visibility.Visible)
+        {
+            reserved = SystemParameters.VerticalScrollBarWidth;
+        }
+
+        AppsHeader.Margin = new Thickness(16, 12, 16 + reserved, 8);
+    }
+
+    private static T? FindDescendant<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            if (FindDescendant<T>(child) is { } nested) return nested;
+        }
+        return null;
     }
 
     /// <summary>关闭窗口时隐藏到托盘，而不是退出程序。</summary>
@@ -318,6 +352,9 @@ public partial class MainWindow
 
         EmptyAppsHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateStatus();
+
+        // 项数变化可能引起滚动条出现/消失，重新对齐表头
+        Dispatcher.BeginInvoke(UpdateAppsHeaderMargin, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     /// <summary>

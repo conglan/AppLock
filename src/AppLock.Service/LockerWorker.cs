@@ -47,6 +47,15 @@ public sealed class LockerWorker : BackgroundService
     private volatile AppLockConfig _config = new();
     private FileSystemWatcher? _configWatcher;
 
+    // UI 守护：用户主动退出 UI 时置位，避免服务与他抢着拉起；
+    // 只有 UI 重新启动并主动报告（UI_STANDBY|0）才解除。
+    private volatile bool _uiStandby;
+    private DateTime _nextUiGuardCheck = DateTime.MinValue;
+
+    // 最近一次「校验主/退出密码」成功的时间。
+    // UI 退出必经密码验证，以此作为「用户主动退出」的可靠判据。
+    private long _lastPasswordVerifyTicks;
+
     public LockerWorker(ILogger<LockerWorker> logger) => _logger = logger;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -97,11 +106,54 @@ public sealed class LockerWorker : BackgroundService
                 "配置已加载：保护 {Count} 个应用，总开关 {Enabled}，失败阈值 {Max} 次 / 冷却 {Lockout}s。",
                 loaded.ProtectedApps.Count, loaded.ProtectionEnabled,
                 loaded.MaxFailedAttempts, loaded.LockoutSeconds);
+
+            SyncIfeoIfEnabled();
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "配置加载失败，使用默认配置。");
             _config = new AppLockConfig();
+        }
+    }
+
+    /// <summary>
+    /// IFEO 注册持久化在注册表里，但以下情况会与实际不一致：
+    ///   - 服务升级/更换安装目录（Launcher 路径变了）
+    ///   - 应用列表增删
+    ///   - 注册表被手工清理
+    /// 启动与配置变更时按需重新注册，保证「零闪烁」始终生效。
+    /// </summary>
+    private void SyncIfeoIfEnabled()
+    {
+        try
+        {
+            var config = _config;
+            if (!config.IfeoEnabled) return;
+
+            string launcherPath = Path.Combine(
+                Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory,
+                "AppLock.Launcher.exe");
+
+            if (!File.Exists(launcherPath))
+            {
+                _logger.LogWarning("IFEO 自动同步跳过：找不到 Launcher：{Path}", launcherPath);
+                return;
+            }
+
+            var exeNames = config.ProtectedApps
+                .Where(a => !string.IsNullOrWhiteSpace(a.FileName))
+                .Select(a => a.FileName)
+                .ToList();
+
+            if (exeNames.Count == 0) return;
+
+            var (registered, removed) = IfeoManager.SyncAll(exeNames, launcherPath);
+            _logger.LogInformation("IFEO 已同步：{Registered}/{Total} 个注册，清理 {Removed} 个失效项。",
+                registered, exeNames.Count, removed);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("IFEO 自动同步失败：{Message}", ex.Message);
         }
     }
 
@@ -261,9 +313,72 @@ public sealed class LockerWorker : BackgroundService
                 if (!currentPids.Contains(pid)) _approvedPids.TryRemove(pid, out _);
 
             int delay = Math.Clamp(config.PollingIntervalMs, 50, 5000);
+            EnsureUiRunning();
             try { await Task.Delay(delay, token); }
             catch (OperationCanceledException) { break; }
         }
+    }
+
+    /// <summary>
+    /// 确保 AppLock.UI 常驻（每 5 秒最多检查一次）。
+    ///
+    /// 为什么需要：拦截完全依赖 UI 弹密码框。用户用任务管理器结束 UI 后，
+    /// 受保护应用会被「只杀不放」，保护变成永久锁死。
+    /// 这里发现 UI 不在就用服务（SYSTEM）在用户会话中拉起。
+    /// 用户通过「退出」正常退出时会先发 UI_STANDBY，不会与服务抢。
+    /// </summary>
+    private void EnsureUiRunning()
+    {
+        if (DateTime.UtcNow < _nextUiGuardCheck) return;
+        _nextUiGuardCheck = DateTime.UtcNow.AddSeconds(5);
+
+        bool running = false;
+        var processes = Process.GetProcessesByName("AppLock.UI");
+        try
+        {
+            foreach (var p in processes)
+            {
+                try
+                {
+                    if (!p.HasExited) { running = true; break; }
+                }
+                catch { }
+            }
+        }
+        finally
+        {
+            foreach (var p in processes) p.Dispose();
+        }
+
+        if (running)
+        {
+            // 不清除待机标记：只能由 UI 重新启动后主动报告（UI_STANDBY|0）来解除，
+            // 否则刚设置待机、UI 还没退完时就会被误清掉。
+            return;
+        }
+
+        if (_uiStandby) return;
+
+        // 双保险：刚完成过密码验证（退出 UI / 关闭保护），视为用户主动操作。
+        // 不依赖 IPC 命令是否送达（退出时进程很快消失，命令可能丢）。
+        long verifyTicks = Interlocked.Read(ref _lastPasswordVerifyTicks);
+        if (verifyTicks != 0 &&
+            DateTime.UtcNow - new DateTime(verifyTicks, DateTimeKind.Utc) < TimeSpan.FromSeconds(90))
+        {
+            _logger.LogInformation("刚完成密码验证，判定为用户主动退出，暂不拉起 UI。");
+            return;
+        }
+
+        if (!_config.ProtectionEnabled) return;
+
+        string uiPath = Path.Combine(AppContext.BaseDirectory, "AppLock.UI.exe");
+        if (!File.Exists(uiPath)) return;
+
+        var (ok, error) = AppLock.Service.Native.UserSessionLauncher.Launch(uiPath);
+        if (ok)
+            _logger.LogInformation("检测到 UI 未运行，已自动拉起。");
+        else
+            _logger.LogDebug("自动拉起 UI 失败：{Error}", error);
     }
 
     private static string? TryGetMainModulePath(Process p)
@@ -591,6 +706,18 @@ public sealed class LockerWorker : BackgroundService
                         // UI 与 Launcher 均为普通权限，无法写 HKLM。
                         await HandleLaunchTargetAsync(writer, args);
                         break;
+
+                    case IpcCommands.UiStandby:
+                    {
+                        // args[0] = "1" 或空：用户主动退出，暂停自动拉起
+                        // args[0] = "0"：UI 已启动，恢复自动拉起
+                        bool standby = args.Length == 0 || args[0] != "0";
+                        _uiStandby = standby;
+                        _logger.LogInformation(standby
+                            ? "UI 主动退出，暂停自动拉起。"
+                            : "UI 已启动，恢复自动拉起。");
+                        break;
+                    }
                 }
             }
         }
@@ -721,6 +848,7 @@ public sealed class LockerWorker : BackgroundService
         if (!config.HasPassword)
         {
             // 未设置密码时，敏感操作无需验证
+            Interlocked.Exchange(ref _lastPasswordVerifyTicks, DateTime.UtcNow.Ticks);
             await writer.WriteLineAsync(IpcResponses.Success);
             return;
         }
@@ -743,6 +871,10 @@ public sealed class LockerWorker : BackgroundService
         }
 
         throttle.RecordSuccess();
+
+        // 供 UI 守护判断「用户主动退出」：退出流程必经此校验
+        Interlocked.Exchange(ref _lastPasswordVerifyTicks, DateTime.UtcNow.Ticks);
+
         await writer.WriteLineAsync(IpcResponses.Success);
     }
 
@@ -1299,6 +1431,9 @@ public sealed class LockerWorker : BackgroundService
                 ConfigStore.Save(newConfig);
                 _config = newConfig;
                 ClearAllCaches();
+
+                // 应用列表可能变化：若已启用 IFEO，立即补齐/清理注册项
+                SyncIfeoIfEnabled();
 
                 _logger.LogInformation("配置已通过 IPC 更新（密码字段保持不变）。");
                 if (_config.AuditLoggingEnabled)

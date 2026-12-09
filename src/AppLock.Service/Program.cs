@@ -2,6 +2,7 @@ using AppLock.Core.Config;
 using AppLock.Core.Security;
 using AppLock.Core.SystemIntegration;
 using AppLock.Service;
+using AppLock.Service.Security;
 using Microsoft.Extensions.Hosting.WindowsServices;
 
 // ───────────────────────── 命令行模式 ─────────────────────────
@@ -17,12 +18,21 @@ var builder = Host.CreateApplicationBuilder(args);
 // 支持以 Windows 服务方式运行，也支持控制台调试
 builder.Services.AddWindowsService(options =>
 {
-    options.ServiceName = "AppLock";
+    // 与 sc create 注册的服务名保持一致（中性命名，见 ServiceInstaller）
+    options.ServiceName = ServiceInstaller.ServiceName;
 });
 
 builder.Services.AddHostedService<LockerWorker>();
 
 var host = builder.Build();
+
+// 服务进程自保：给进程加 Deny ACE，任务管理器直接结束会返回「拒绝访问」。
+// 仅在真正的服务模式下启用；控制台调试不保护，方便随时结束。
+if (WindowsServiceHelpers.IsWindowsService())
+{
+    ProcessProtection.Protect();
+}
+
 host.Run();
 return 0;
 

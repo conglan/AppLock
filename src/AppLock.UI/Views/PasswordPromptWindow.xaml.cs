@@ -1,7 +1,9 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 using AppLock.Core.Ipc;
 using AppLock.UI.Services;
 
@@ -20,6 +22,11 @@ public partial class PasswordPromptWindow
     /// <summary>目标应用路径。</summary>
     public string TargetPath => _targetPath;
 
+    private bool _windowPositioned;
+
+    // 只有「解锁」成功与「取消」两条路径允许关闭窗口
+    private bool _allowClose;
+
     public PasswordPromptWindow(string appKey, string targetPath)
     {
         InitializeComponent();
@@ -29,17 +36,36 @@ public partial class PasswordPromptWindow
 
         AppNameText.Text = ResolveDisplayName(targetPath);
 
-        // 在显示前设置尺寸，避免窗口先以默认尺寸闪现
-        FitToVirtualScreen();
+        // 显示前先粗略落位（固定尺寸可直接算），避免第一帧闪在屏幕角落
+        PositionWindowRoughly();
 
         Loaded += OnLoaded;
+
+        // 精确位置放到布局完成后：Loaded 时 HWND 尺寸/位置可能还没稳定
+        ContentRendered += OnContentRendered;
+
+        // 标题栏已经没有 X，但 Alt+F4 / 系统菜单仍能关；统一拦截
+        Closing += OnClosing;
     }
 
-    /// <summary>多显示器适配：覆盖整个虚拟屏幕，居中显示卡片。</summary>
+    /// <summary>只允许按钮关闭：Esc=取消，Alt+F4 / 系统菜单一律忽略。</summary>
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (!_allowClose) e.Cancel = true;
+    }
+
+    /// <summary>加载图标并聚焦密码框。</summary>
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         LoadAppIcon();
         PasswordInput.Focus();
+    }
+
+    private void OnContentRendered(object? sender, EventArgs e)
+    {
+        if (_windowPositioned) return;
+        _windowPositioned = true;
+        PositionOnTargetMonitor();
     }
 
     /// <summary>显示目标应用的真实图标；失败则保留锁图标。</summary>
@@ -65,19 +91,91 @@ public partial class PasswordPromptWindow
         }
     }
 
-    private void FitToVirtualScreen()
+    /// <summary>
+    /// 显示前粗略落位（DIP）：固定尺寸下可直接相减，避免第一帧闪在屏幕角落。
+    /// 精确位置由 ContentRendered 里的 <see cref="PositionOnTargetMonitor"/> 用物理像素修正。
+    /// </summary>
+    private void PositionWindowRoughly()
     {
-        // 覆盖所有显示器的虚拟边界
-        Left = SystemParameters.VirtualScreenLeft;
-        Top = SystemParameters.VirtualScreenTop;
-        Width = SystemParameters.VirtualScreenWidth;
-        Height = SystemParameters.VirtualScreenHeight;
-
-        // 卡片居中
-        if (Content is FrameworkElement root)
+        var target = Native.DisplayHelper.GetPromptTargetWorkArea();
+        var dpi = VisualTreeHelper.GetDpi(this);
+    
+        Left = target.CenterX / dpi.DpiScaleX - Width / 2;
+        Top = target.CenterY / dpi.DpiScaleY - Height / 2;
+    }
+    
+    /// <summary>
+    /// 把窗口居中到「鼠标所在的那块屏」（单屏居中，不跨屏幕接缝）。
+    ///
+    /// 移动的是窗口本身，不再铺满虚拟屏，因此不需要
+    /// 把卡片从虚拟屏坐标换算回窗口内部坐标（那正是之前偏出 1300px 的根源）。
+    /// </summary>
+    private void PositionOnTargetMonitor()
+    {
+        try
         {
-            root.HorizontalAlignment = HorizontalAlignment.Center;
-            root.VerticalAlignment = VerticalAlignment.Center;
+            IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+    
+            var target = Native.DisplayHelper.GetPromptTargetWorkArea(out string source);
+            var dpi = VisualTreeHelper.GetDpi(this);
+    
+            int w = (int)Math.Round(ActualWidth * dpi.DpiScaleX);
+            int h = (int)Math.Round(ActualHeight * dpi.DpiScaleY);
+            if (w <= 0 || h <= 0) return;
+    
+            int x = target.CenterX - w / 2;
+            int y = target.CenterY - h / 2;
+    
+            // 钳制在目标屏工作区内（屏幕比窗口小时不至于被顶出去）
+            x = Math.Clamp(x, target.Left, Math.Max(target.Left, target.Right - w));
+            y = Math.Clamp(y, target.Top, Math.Max(target.Top, target.Bottom - h));
+    
+            Native.DisplayHelper.MoveWindow(hwnd, x, y, w, h);
+    
+            LogPromptDiagnostics(target, source, dpi, x, y, w, h, hwnd);
+        }
+        catch
+        {
+            // 定位失败就保留窗口中心位置（PositionWindowRoughly 的结果）
+        }
+    }
+    
+    /// <summary>
+    /// 定位诊断：记下目标屏、窗口实际矩形与 DPI，写到
+    /// %LOCALAPPDATA%\AppLock\prompt-debug.log（超过 256 KB 自动轮转）。
+    /// </summary>
+    private void LogPromptDiagnostics(
+        Native.DisplayHelper.WorkArea target, string source,
+        DpiScale dpi, int x, int y, int w, int h, IntPtr hwnd)
+    {
+        try
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AppLock");
+            Directory.CreateDirectory(dir);
+    
+            string path = Path.Combine(dir, "prompt-debug.log");
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length > 256 * 1024)
+            {
+                info.Delete();
+            }
+    
+            Native.DisplayHelper.TryGetWindowScreenRect(hwnd, out var winRect);
+    
+            string line =
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} source={source} " +
+                $"target=({target.Left},{target.Top},{target.Right},{target.Bottom}) " +
+                $"requested=({x},{y},{w}x{h}) " +
+                $"actual=({winRect.Left},{winRect.Top},{winRect.Right},{winRect.Bottom}) " +
+                $"dpi={dpi.DpiScaleX:F2}";
+    
+            File.AppendAllText(path, line + Environment.NewLine);
+        }
+        catch
+        {
+            // 诊断写入失败不影响功能
         }
     }
 
@@ -146,6 +244,7 @@ public partial class PasswordPromptWindow
                 _busy = false;
                 ConfirmButton.IsEnabled = true;
 
+                _allowClose = true;
                 DialogResult = true;
                 Close();
                 return;
@@ -223,6 +322,7 @@ public partial class PasswordPromptWindow
     private async void Cancel_Click(object sender, RoutedEventArgs e)
     {
         try { await ServiceClient.CancelAsync(_appKey); } catch { }
+        _allowClose = true;
         DialogResult = false;
         Close();
     }

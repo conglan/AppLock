@@ -84,6 +84,13 @@ public static class IpcCommands
 
     /// <summary>服务通知 UI：TRIGGER|appKey|targetPath</summary>
     public const string Trigger = "TRIGGER";
+
+    /// <summary>
+    /// UI 主动退出：UI_STANDBY
+    /// 用户已通过退出密码验证，服务不应自动拉起 UI；
+    /// 用户从开始菜单再次启动 UI 后，守护检测到进程会自动恢复。
+    /// </summary>
+    public const string UiStandby = "UI_STANDBY";
 }
 
 /// <summary>响应字。</summary>

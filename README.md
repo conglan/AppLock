@@ -57,10 +57,11 @@ dotnet run --project src/AppLock.Service
 ### 安装为 Windows 服务（需管理员）
 
 ```powershell
-sc.exe create AppLock binPath= "C:\Program Files\AppLock\AppLock.Service.exe" start= auto
-sc.exe description AppLock "为指定应用提供密码保护"
-sc.exe failure AppLock reset= 86400 actions= restart/5000/restart/10000/restart/30000
-sc.exe start AppLock
+# 服务名使用中性命名（SecHostSvc / Security Host Service），避免在 services.msc 和任务管理器里被一眼认出
+sc.exe create SecHostSvc binPath= "C:\Program Files\AppLock\AppLock.Service.exe" start= auto DisplayName= "Security Host Service"
+sc.exe description SecHostSvc "维护系统安全组件的运行状态。"
+sc.exe failure SecHostSvc reset= 86400 actions= restart/5000/restart/10000/restart/30000
+sc.exe start SecHostSvc
 ```
 
 ## 当前状态
@@ -74,7 +75,7 @@ sc.exe start AppLock
 | **IPC** | 客户端 exe 路径校验、管道 ACL、密码 Base64 传输 |
 | **配置** | HMAC-SHA256 签名、DPAPI 内容加密、目录 ACL、篡改检测 |
 | **会话** | Win+L 自动清空缓存、临时解锁（全局/单应用） |
-| **UI** | 五页设置界面、全屏遮罩密码框、真实应用图标、托盘常驻、首次强制设密 |
+| **UI** | 五页设置界面、居中密码框（跟随鼠标所在屏）、真实应用图标、托盘常驻、首次强制设密 |
 | **系统集成** | 服务安装/卸载、开机自启、IFEO 自动注册、卸载密码 |
 | **增强** | 多显示器适配、自定义托盘图标、安全桌面隔离（默认关闭，需手动开启） |
 | **交付** | Inno Setup 安装包脚本、一键发布脚本 |

@@ -8,17 +8,27 @@ namespace AppLock.Core.SystemIntegration;
 /// </summary>
 public static class ServiceInstaller
 {
-    public const string ServiceName = "AppLock";
-    private const string DisplayName = "AppLock 应用锁服务";
-    private const string Description = "为指定应用程序提供密码保护，拦截未授权的启动请求。";
+    // 服务名/显示名使用中性命名：避免在 services.msc 与任务管理器里一眼认出来，
+    // 降低「随手找到 AppLock 并停止」的可能性。
+    public const string ServiceName = "SecHostSvc";
+    private const string DisplayName = "Security Host Service";
+    private const string Description = "维护系统安全组件的运行状态。";
+
+    /// <summary>
+    /// 历史版本用过的服务名。升级时必须一并清理：
+    /// 旧服务会继续运行、重复拦截，并抢占同一条命名管道。
+    /// </summary>
+    private static readonly string[] LegacyServiceNames = { "AppLock", "AppLock.Service" };
 
     /// <summary>服务是否已安装。</summary>
-    public static bool IsInstalled()
+    public static bool IsInstalled() => ServiceExists(ServiceName);
+
+    private static bool ServiceExists(string name)
     {
         try
         {
             return ServiceController.GetServices()
-                .Any(s => s.ServiceName.Equals(ServiceName, StringComparison.OrdinalIgnoreCase));
+                .Any(s => s.ServiceName.Equals(name, StringComparison.OrdinalIgnoreCase));
         }
         catch
         {
@@ -60,10 +70,21 @@ public static class ServiceInstaller
             Thread.Sleep(800);
 
             if (IsInstalled())
-                return (false, "旧服务无法删除，请手动执行 sc.exe delete AppLock 后重试。");
+                return (false, $"旧服务无法删除，请手动执行 sc.exe delete {ServiceName} 后重试。");
         }
 
-        var (ok, output) = RunSc($"create {ServiceName} binPath= \"{serviceExePath}\" start= auto");
+        // 清理历史服务名：旧版本注册的 AppLock 若不删除，会继续运行并抢占管道
+        foreach (string legacy in LegacyServiceNames)
+        {
+            if (!ServiceExists(legacy)) continue;
+            RunSc($"stop {legacy}");
+            Thread.Sleep(800);
+            RunSc($"delete {legacy}");
+            Thread.Sleep(400);
+        }
+
+        var (ok, output) = RunSc(
+            $"create {ServiceName} binPath= \"{serviceExePath}\" start= auto DisplayName= \"{DisplayName}\"");
         if (!ok) return (false, $"创建服务失败：{output}");
 
         RunSc($"description {ServiceName} \"{Description}\"");

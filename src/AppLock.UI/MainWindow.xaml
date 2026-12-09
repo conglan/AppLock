@@ -87,7 +87,8 @@
                             </Grid.RowDefinitions>
 
                             <!-- 表头 -->
-                            <Grid Grid.Row="0" Margin="16,12,16,8">
+                            <!-- 右边距由代码随滚动条出现/消失动态调整，保证与行对齐 -->
+                            <Grid x:Name="AppsHeader" Grid.Row="0" Margin="16,12,16,8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="160" />
@@ -100,7 +101,22 @@
 
                             <Separator Grid.Row="0" VerticalAlignment="Bottom" />
 
-                            <ListView x:Name="AppsListView" Grid.Row="1" Margin="8" SelectionMode="Single">
+                            <ListView x:Name="AppsListView" Grid.Row="1" Margin="8,0,8,8" SelectionMode="Single"
+                                      BorderThickness="0" Background="Transparent"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <!-- 关键：ListViewItem 默认 HorizontalContentAlignment=Left，
+                                     行内 Grid 不会被拉满，导致 * 列退化为内容宽（列错位）。
+                                     注意：不要写 BasedOn="{StaticResource {x:Type ListViewItem}}"——
+                                     WPF-UI 的资源里没有这个 key，运行时解析失败会直接崩溃。
+                                     主题外观来自控件的默认主题样式，不受这些 Setter 影响。 -->
+                                <ListView.ItemContainerStyle>
+                                    <Style TargetType="ListViewItem">
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                        <Setter Property="Padding" Value="0" />
+                                        <Setter Property="Margin" Value="0" />
+                                        <Setter Property="MinHeight" Value="0" />
+                                    </Style>
+                                </ListView.ItemContainerStyle>
                                 <ListView.ItemTemplate>
                                     <DataTemplate>
                                         <Grid Margin="8,6">

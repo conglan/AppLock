@@ -165,6 +165,25 @@ public static class ServiceClient
             token);
     }
 
+    /// <summary>
+    /// 告知服务 UI 的守护状态：
+    ///   standby=true  → 用户主动退出，不要自动拉起（参数 1）
+    ///   standby=false → UI 已启动，恢复自动拉起（参数 0）
+    /// </summary>
+    public static async Task SetUiStandbyAsync(bool standby, CancellationToken token = default)
+    {
+        try
+        {
+            await SendCommandAsync(
+                IpcMessage.Encode(IpcCommands.UiStandby, standby ? "1" : "0"),
+                token);
+        }
+        catch
+        {
+            // 服务不可用时忽略：不影响 UI 自身启停
+        }
+    }
+
     private static async Task<string> SendCommandAsync(string message, CancellationToken token)
     {
         try

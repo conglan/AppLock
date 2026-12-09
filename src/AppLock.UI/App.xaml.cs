@@ -39,6 +39,10 @@ public partial class App : Application
 
         CreateTrayIcon();
 
+        // 通知服务：UI 已启动，恢复「UI 缺失自动拉起」的守护。
+        // 不阻塞启动（服务未运行时自然失败，不影响 UI）。
+        _ = Services.ServiceClient.SetUiStandbyAsync(false);
+
         // 后台常驻监听服务发来的解锁请求
         _listener = new TriggerListener();
         _listener.Triggered += OnTriggered;
@@ -207,6 +211,11 @@ public partial class App : Application
         // 避免 ExitApplication 与 OnExit 各释放一次导致
         // ObjectDisposedException（CancellationTokenSource has been disposed）。
         IsExiting = true;
+
+        // 通知服务：这是用户通过密码验证后的主动退出，不要自动拉起 UI。
+        // 最多等 1.5 秒，避免服务无响应时卡住退出流程。
+        try { Services.ServiceClient.SetUiStandbyAsync(true).Wait(TimeSpan.FromSeconds(1.5)); } catch { }
+
         Shutdown();
     }
 
