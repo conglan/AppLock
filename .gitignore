@@ -25,6 +25,9 @@ TestResults/
 coverage*.json
 coverage*.xml
 
+# ────── 本地调试截图 ───────
+.applock-shots/
+
 # ───────── 临时文件 ─────────
 *.tmp
 *.log

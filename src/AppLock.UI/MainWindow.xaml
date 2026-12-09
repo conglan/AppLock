@@ -76,7 +76,9 @@
                         <ui:Button Content="移除选中" Icon="{ui:SymbolIcon Delete24}" Appearance="Secondary"
                                    Click="RemoveApp_Click" Margin="0,0,8,0" />
                         <ui:Button Content="刷新" Icon="{ui:SymbolIcon ArrowClockwise24}" Appearance="Secondary"
-                                   Click="RefreshApps_Click" />
+                                   Click="RefreshApps_Click" Margin="0,0,8,0" />
+                        <ui:Button Content="时段策略" Icon="{ui:SymbolIcon Clock24}" Appearance="Secondary"
+                                   Click="AppSchedule_Click" />
                     </StackPanel>
 
                     <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="0">
@@ -185,6 +187,28 @@
                                                Margin="12,0,0,0" Style="{StaticResource HintText}" />
                                 </Grid>
                                 <ui:ToggleSwitch x:Name="GlobalUnlockToggle" Content="临时解锁对所有应用生效" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <TextBlock Text="验证时段（时段内只需验证一次）" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
+                                           Text="命中时段时启动受保护应用仍需输入密码，一次验证后有效期延续到该时段结束，期间不再重复询问；时段外仍按「临时解锁时长」判定。时段由服务端判定，支持多段、按星期与跨午夜。" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="ScheduleSummaryText" Grid.Column="0"
+                                               VerticalAlignment="Center" Margin="0,0,12,0"
+                                               Style="{StaticResource HintText}" Text="未设置" />
+                                    <ui:Button Grid.Column="1" Content="编辑时段…" Margin="0,0,8,0"
+                                               Click="EditSchedule_Click" />
+                                    <ui:Button Grid.Column="2" Content="清除" Appearance="Secondary"
+                                               Click="ClearSchedule_Click" />
+                                </Grid>
                             </StackPanel>
                         </Border>
 
@@ -384,8 +408,8 @@
                     <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,12">
                         <ui:Button Content="刷新" Icon="{ui:SymbolIcon ArrowClockwise24}" Appearance="Secondary"
                                    Click="RefreshLogs_Click" Margin="0,0,8,0" />
-                        <ui:Button Content="打开日志文件" Icon="{ui:SymbolIcon FolderOpen24}" Appearance="Secondary"
-                                   Click="OpenLogFile_Click" />
+                        <ui:Button Content="导出日志" Icon="{ui:SymbolIcon FolderOpen24}" Appearance="Secondary"
+                                   Click="ExportLogFile_Click" />
                     </StackPanel>
 
                     <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="0">

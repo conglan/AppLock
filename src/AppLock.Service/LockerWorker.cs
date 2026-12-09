@@ -454,6 +454,39 @@ public sealed class LockerWorker : BackgroundService
         }
     }
 
+    /// <summary>
+    /// 应用当前若处于验证时段内，输出该时段的结束时刻。
+    /// 判定必须在服务端：UI 与 Launcher 都是普通权限进程，客户端判定可被绕过。
+    /// </summary>
+    private bool TryGetScheduleWindowEnd(ProtectedApp app, out DateTime end)
+    {
+        var windows = app.ScheduleMode switch
+        {
+            ScheduleMode.Disabled => null,
+            ScheduleMode.Custom => app.AllowedWindows,
+            _ => _config.AllowedWindows
+        };
+
+        return ScheduleEvaluator.TryGetWindowEnd(windows, DateTime.Now, out end);
+    }
+
+    /// <summary>按 appKey（文件名去扩展名、小写）找到规则并取时段结束时刻（IFEO 路径用）。</summary>
+    private bool TryGetAppScheduleWindowEnd(string appKey, out DateTime end)
+    {
+        foreach (var app in _config.ProtectedApps)
+        {
+            if (!string.Equals(
+                    Path.GetFileNameWithoutExtension(app.FileName),
+                    appKey,
+                    StringComparison.OrdinalIgnoreCase)) continue;
+
+            return TryGetScheduleWindowEnd(app, out end);
+        }
+
+        end = default;
+        return false;
+    }
+
     private void HandleMatchedProcess(Process p, ProtectedApp rule, string? filePath)
     {
         string appKey = Path.GetFileNameWithoutExtension(rule.FileName).ToLowerInvariant();
@@ -476,6 +509,9 @@ public sealed class LockerWorker : BackgroundService
             _approvedPids.TryAdd(p.Id, appKey);
             return;
         }
+
+        // 时段不放宽启动限制：命中时段仍需首次密码验证，
+        // 验证后由 HandleUnlockAsync 把有效期延长到时段结束（见上方的解锁缓存判定）。
 
         // 已有提示在等待输入 → 直接杀掉，避免重复弹窗
         lock (_promptLock)
@@ -659,8 +695,8 @@ public sealed class LockerWorker : BackgroundService
                             string appKey = args[0].Trim().ToLowerInvariant();
                             string targetPath = args[1];
 
-                            // 关键：先查解锁缓存。若已解锁，直接放行，
-                            // 否则 IFEO 会陷入「弹窗→认证→启动→再弹窗」死循环。
+                            // 关键：先查解锁缓存（时段内验证过也在其中，其有效期已延续到时段结束）。
+                            // 命中则直接放行，否则 IFEO 会陷入「弹窗→认证→启动→再弹窗」死循环。
                             if (IsUnlocked(appKey))
                             {
                                 _logger.LogInformation("Launcher 请求认证：{App} 已解锁，直接放行。", appKey);
@@ -759,8 +795,11 @@ public sealed class LockerWorker : BackgroundService
                     Publisher = a.Publisher,
                     OriginalFileName = a.OriginalFileName,
                     Enabled = a.Enabled,
+                    ScheduleMode = a.ScheduleMode,
+                    AllowedWindows = a.AllowedWindows.Select(w => w.Clone()).ToList(),
                     AddedAt = a.AddedAt
                 }).ToList(),
+                AllowedWindows = config.AllowedWindows.Select(w => w.Clone()).ToList(),
                 TrustedParents = config.TrustedParents.ToList(),   // 深拷贝，避免 UI 侧修改污染服务端内存配置
                 UninstallPasswordHash = null,      // 不返回哈希
                 UninstallPasswordConfigured = config.HasUninstallPassword,
@@ -944,6 +983,7 @@ public sealed class LockerWorker : BackgroundService
             ProtectionEnabled = config.ProtectionEnabled,
             AuditLoggingEnabled = config.AuditLoggingEnabled,
             ProtectedApps = config.ProtectedApps.ToList(),   // 深拷贝，避免与旧配置共享引用
+            AllowedWindows = config.AllowedWindows.ToList(),
             TrustedParents = config.TrustedParents.ToList(),
             UninstallPasswordHash = isUninstall ? newHash : config.UninstallPasswordHash,
             UninstallPasswordConfigured = isUninstall ? true : config.UninstallPasswordConfigured,
@@ -1255,6 +1295,7 @@ public sealed class LockerWorker : BackgroundService
         ProtectionEnabled = source.ProtectionEnabled,
         AuditLoggingEnabled = source.AuditLoggingEnabled,
         ProtectedApps = source.ProtectedApps.ToList(),   // 深拷贝，避免与旧配置共享引用
+        AllowedWindows = source.AllowedWindows.ToList(),
         TrustedParents = source.TrustedParents.ToList(),
         UninstallPasswordHash = source.UninstallPasswordHash,
         UninstallPasswordConfigured = source.UninstallPasswordConfigured,
@@ -1325,18 +1366,31 @@ public sealed class LockerWorker : BackgroundService
         // 临时解锁时长。配置为 0 或负数时按 1 分钟处理（UI 已限制最小 1 分钟），
         // 避免出现「解锁后立刻又要求输入密码」的异常体验。
         int minutes = Math.Max(1, config.TempUnlockMinutes);
-        var duration = TimeSpan.FromMinutes(minutes);
+        DateTimeOffset until = DateTimeOffset.UtcNow.AddMinutes(minutes);
+        string detail = $"有效期 {minutes} 分钟（全局={config.TempUnlockGlobal}）";
+
+        // 命中验证时段：有效期延续到时段结束，实现「时段内只需输入一次密码」。
+        // 全局解锁不做延长——它会放行所有应用，不能按单个应用的时段放大范围。
+        if (!config.TempUnlockGlobal && TryGetAppScheduleWindowEnd(appKey, out DateTime windowEnd))
+        {
+            var windowUntil = new DateTimeOffset(windowEnd);
+            if (windowUntil > until)
+            {
+                until = windowUntil;
+                detail = $"时段内验证，有效期至 {windowEnd:MM-dd HH:mm}";
+            }
+        }
 
         if (config.TempUnlockGlobal)
-            _unlockCache["*"] = DateTimeOffset.UtcNow.Add(duration);
+            _unlockCache["*"] = until;
         else
-            _unlockCache[appKey] = DateTimeOffset.UtcNow.Add(duration);
+            _unlockCache[appKey] = until;
 
         lock (_promptLock) { _activePrompts.TryRemove(appKey, out _); }
 
-        _logger.LogInformation("解锁成功：{App}，有效期 {Minutes} 分钟。", appKey, minutes);
+        _logger.LogInformation("解锁成功：{App}，{Detail}。", appKey, detail);
         if (config.AuditLoggingEnabled)
-            AuditLog.Write("UNLOCK", appKey, $"有效期 {minutes} 分钟（全局={config.TempUnlockGlobal}）");
+            AuditLog.Write("UNLOCK", appKey, detail);
 
         await writer.WriteLineAsync(IpcResponses.Success);
     }

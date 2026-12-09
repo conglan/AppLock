@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -23,6 +24,9 @@ public partial class MainWindow
 {
     private AppLockConfig _config = new();
     private readonly ObservableCollection<ProtectedApp> _apps = new();
+
+    /// <summary>UI 侧编辑中的放行时段副本，保存时写回 _config。</summary>
+    private List<TimeWindow> _allowedWindows = new();
     private readonly ObservableCollection<LogRow> _logs = new();
 
     /// <summary>
@@ -285,6 +289,9 @@ public partial class MainWindow
             _syncingToggles = false;
         }
 
+        _allowedWindows = _config.AllowedWindows.Select(w => w.Clone()).ToList();
+        UpdateScheduleSummary();
+
         RefreshTrustedParents();
 
         PasswordStatusText.Text = _config.PasswordConfigured ? "已设置密码" : "尚未设置密码，请先设置";
@@ -474,11 +481,87 @@ public partial class MainWindow
         _config.LockoutSeconds = (int)(LockoutSecondsBox.Value ?? 60);
         _config.PollingIntervalMs = (int)(PollingBox.Value ?? 300);
         _config.AuditLoggingEnabled = AuditToggle.IsChecked == true;
+        _config.AllowedWindows = _allowedWindows.Select(w => w.Clone()).ToList();
 
         bool pushed = await PushConfigAsync();
         MessageBox.Show(pushed ? "设置已保存并生效。" : "保存失败：服务未响应（请确认服务正在运行）。",
             "AppLock", MessageBoxButton.OK,
             pushed ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    }
+
+    // ───────────────────────── 免密放行时段 ─────────────────────────
+
+    private void UpdateScheduleSummary()
+    {
+        ScheduleSummaryText.Text = _allowedWindows.Count == 0
+            ? "未设置（任何时间都按解锁时长）"
+            : $"{ScheduleEvaluator.Describe(_allowedWindows)}（时段内只需验证一次）";
+    }
+
+    private async void EditSchedule_Click(object sender, RoutedEventArgs e)
+    {
+        var editor = new ScheduleEditorWindow(_allowedWindows) { Owner = this };
+        if (editor.ShowDialog() != true) return;
+
+        _allowedWindows = editor.Result;
+        UpdateScheduleSummary();
+        await SaveScheduleAsync();
+    }
+
+    private async void ClearSchedule_Click(object sender, RoutedEventArgs e)
+    {
+        if (_allowedWindows.Count == 0) return;
+
+        var confirm = MessageBox.Show(
+            "清除后所有受保护应用在任何时间都需要密码，确定吗？",
+            "AppLock", MessageBoxButton.YesNo, MessageBoxImage.Question);
+
+        if (confirm != MessageBoxResult.Yes) return;
+
+        _allowedWindows = new List<TimeWindow>();
+        UpdateScheduleSummary();
+        await SaveScheduleAsync();
+    }
+
+    private async Task SaveScheduleAsync()
+    {
+        _config.AllowedWindows = _allowedWindows.Select(w => w.Clone()).ToList();
+
+        bool pushed = await PushConfigAsync();
+        MessageBox.Show(pushed ? "验证时段已保存并生效。" : "保存失败：服务未响应。",
+            "AppLock", MessageBoxButton.OK,
+            pushed ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    }
+
+    /// <summary>为选中的应用设置例外：继承全局验证时段，或任何时间都按解锁时长。</summary>
+    private async void AppSchedule_Click(object sender, RoutedEventArgs e)
+    {
+        if (AppsListView.SelectedItem is not ProtectedApp selected)
+        {
+            MessageBox.Show("请先在列表中选择应用。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        string current = selected.ScheduleMode == ScheduleMode.Disabled
+            ? "不使用验证时段（始终按解锁时长）"
+            : "继承全局时段";
+
+        var result = MessageBox.Show(
+            $"「{selected.DisplayName}」当前：{current}\n\n" +
+            $"全局时段：{ScheduleEvaluator.Describe(_allowedWindows)}\n\n" +
+            "是 = 继承全局时段（时段内只需验证一次）\n" +
+            "否 = 不使用时段（始终按解锁时长）",
+            "验证时段策略", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+
+        if (result == MessageBoxResult.Cancel) return;
+
+        selected.ScheduleMode = result == MessageBoxResult.Yes
+            ? ScheduleMode.Inherit
+            : ScheduleMode.Disabled;
+
+        RefreshApps();
+        await PushConfigAsync();
     }
 
     // ───────────────────────── 受信任父进程 ─────────────────────────
@@ -609,36 +692,58 @@ public partial class MainWindow
 
     private async void RefreshLogs_Click(object sender, RoutedEventArgs e) => await RefreshLogsAsync();
 
-    private void OpenLogFile_Click(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 导出审计日志到用户可写目录。
+    /// audit.log 位于 ProgramData\AppLock，ACL 只允许 SYSTEM/Administrators；
+    /// 普通权限下 File.Exists 会静默返回 false，因此改为经 IPC 由服务代读后另存。
+    /// </summary>
+    private async void ExportLogFile_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            // UI 是普通权限，ProgramData\AppLock 目录 ACL 仅允许 SYSTEM + Administrators，
-            // 直接打开会抛 UnauthorizedAccessException。先探测可读性再给出明确提示。
-            if (!File.Exists(AuditLog.LogPath))
+            string? json = await ServiceClient.GetLogsAsync(2000);
+            if (string.IsNullOrEmpty(json))
             {
-                MessageBox.Show("暂无日志文件。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("服务未响应，无法导出日志（请确认服务正在运行）。", "AppLock",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
+            List<AuditEntry> entries;
             try
             {
-                using var probe = File.OpenRead(AuditLog.LogPath);
+                entries = JsonSerializer.Deserialize<List<AuditEntry>>(json, ConfigStore.JsonOptions)
+                          ?? new List<AuditEntry>();
             }
-            catch (UnauthorizedAccessException)
+            catch
             {
-                MessageBox.Show(
-                    "当前权限无法直接打开日志文件（位于 ProgramData，仅管理员可读）。\n\n" +
-                    "请使用「审计日志」页查看内容，或以管理员身份运行本程序。",
-                    "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("日志内容解析失败，无法导出。", "AppLock",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
-            Process.Start(new ProcessStartInfo(AuditLog.LogPath) { UseShellExecute = true });
+            string path = Path.Combine(
+                Path.GetTempPath(),
+                $"AppLock-audit-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+
+            var text = new StringBuilder();
+            text.AppendLine("# AppLock 审计日志导出");
+            text.AppendLine($"# 导出时间：{DateTime.Now:yyyy-MM-dd HH:mm:ss}    条数：{entries.Count}");
+            text.AppendLine("# 时间\t事件\t应用\t详情");
+            foreach (var entry in entries.OrderBy(x => x.Timestamp))
+            {
+                text.AppendLine(
+                    $"{entry.Timestamp:yyyy-MM-dd HH:mm:ss}\t{entry.Event}\t{entry.AppKey}\t{entry.Detail}");
+            }
+
+            await File.WriteAllTextAsync(path, text.ToString(), new UTF8Encoding(true));
+
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"无法打开日志：{ex.Message}", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show($"无法导出日志：{ex.Message}", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 

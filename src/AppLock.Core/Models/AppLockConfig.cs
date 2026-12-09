@@ -38,6 +38,12 @@ public sealed class AppLockConfig
     /// <summary>受保护应用列表。</summary>
     public List<ProtectedApp> ProtectedApps { get; set; } = new();
 
+    /// <summary>
+    /// 全局免密放行时段（如工作日 09:00-18:00 直接放行）。
+    /// 为空表示未启用；判定在服务端完成。
+    /// </summary>
+    public List<TimeWindow> AllowedWindows { get; set; } = new();
+
     /// <summary>受信任的父进程名（小写，支持 * 通配）。</summary>
     public List<string> TrustedParents { get; set; } = new();
 

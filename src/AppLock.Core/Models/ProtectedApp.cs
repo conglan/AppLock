@@ -29,6 +29,14 @@ public sealed class ProtectedApp
     /// <summary>是否启用保护。</summary>
     public bool Enabled { get; set; } = true;
 
+    /// <summary>
+    /// 「放行时段」策略：默认继承全局；可单独关闭（如任务管理器始终保持要密码）。
+    /// </summary>
+    public ScheduleMode ScheduleMode { get; set; } = ScheduleMode.Inherit;
+
+    /// <summary>自定义放行时段（ScheduleMode = Custom 时生效）。</summary>
+    public List<TimeWindow> AllowedWindows { get; set; } = new();
+
     /// <summary>添加时间。</summary>
     public DateTimeOffset AddedAt { get; set; } = DateTimeOffset.Now;
 

@@ -184,6 +184,7 @@ public static class ConfigStore
             ProtectionEnabled = source.ProtectionEnabled,
             AuditLoggingEnabled = source.AuditLoggingEnabled,
             ProtectedApps = source.ProtectedApps,
+            AllowedWindows = source.AllowedWindows,
             TrustedParents = source.TrustedParents,
             UninstallPasswordHash = ProtectSecret(source.UninstallPasswordHash),
             UninstallPasswordConfigured = source.UninstallPasswordConfigured,

@@ -107,6 +107,51 @@ var testConfig = new AppLockConfig { TrustedParents = { "code*", "explorer" } };
 Check("通配符 code* 匹配 code", testConfig.TrustedParents.Any(p => p == "code*"));
 Check("精确匹配 explorer", testConfig.TrustedParents.Contains("explorer"));
 
+Console.WriteLine("\n=== 9. 免密放行时段 ===");
+var weekdayWindow = new TimeWindow
+{
+    Days = { DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday },
+    Start = "09:00",
+    End = "18:00"
+};
+Check("工作日白天命中", ScheduleEvaluator.IsInWindow(new[] { weekdayWindow }, new DateTime(2026, 12, 7, 10, 0, 0)));
+Check("开始时刻命中（左闭）", ScheduleEvaluator.IsInWindow(new[] { weekdayWindow }, new DateTime(2026, 12, 7, 9, 0, 0)));
+Check("结束时刻不命中（右开）", !ScheduleEvaluator.IsInWindow(new[] { weekdayWindow }, new DateTime(2026, 12, 7, 18, 0, 0)));
+Check("晚间不命中", !ScheduleEvaluator.IsInWindow(new[] { weekdayWindow }, new DateTime(2026, 12, 7, 20, 0, 0)));
+Check("周末不命中", !ScheduleEvaluator.IsInWindow(new[] { weekdayWindow }, new DateTime(2026, 12, 6, 10, 0, 0)));
+
+var overnight = new TimeWindow { Days = { DayOfWeek.Monday }, Start = "22:00", End = "06:00" };
+Check("跨午夜当天命中", ScheduleEvaluator.IsInWindow(new[] { overnight }, new DateTime(2026, 12, 7, 23, 0, 0)));
+Check("跨午夜次日凌晨命中", ScheduleEvaluator.IsInWindow(new[] { overnight }, new DateTime(2026, 12, 8, 3, 0, 0)));
+Check("跨午夜结束点不命中", !ScheduleEvaluator.IsInWindow(new[] { overnight }, new DateTime(2026, 12, 8, 6, 0, 0)));
+Check("跨午夜开始前不命中", !ScheduleEvaluator.IsInWindow(new[] { overnight }, new DateTime(2026, 12, 7, 21, 59, 0)));
+
+var allDay = new TimeWindow { Days = { DayOfWeek.Saturday }, Start = "08:00", End = "08:00" };
+Check("起止相同视为全天", ScheduleEvaluator.IsInWindow(new[] { allDay }, new DateTime(2026, 12, 5, 23, 30, 0)));
+Check("空时段列表不命中", !ScheduleEvaluator.IsInWindow(Array.Empty<TimeWindow>(), DateTime.Now));
+Check("时段摘要为工作日", ScheduleEvaluator.Describe(new[] { weekdayWindow }).StartsWith("工作日"));
+
+// 时段结束时刻：命中时段时解锁有效期延续到该时刻（时段内只需验证一次）
+Check("同日时段结束于 18:00",
+    ScheduleEvaluator.TryGetWindowEnd(new[] { weekdayWindow }, new DateTime(2026, 12, 7, 10, 0, 0), out var sameDayEnd)
+    && sameDayEnd == new DateTime(2026, 12, 7, 18, 0, 0));
+Check("跨午夜当天结束于次日 06:00",
+    ScheduleEvaluator.TryGetWindowEnd(new[] { overnight }, new DateTime(2026, 12, 7, 23, 0, 0), out var overnightEnd)
+    && overnightEnd == new DateTime(2026, 12, 8, 6, 0, 0));
+Check("跨午夜次日凌晨结束于当日 06:00",
+    ScheduleEvaluator.TryGetWindowEnd(new[] { overnight }, new DateTime(2026, 12, 8, 3, 0, 0), out var overnightEnd2)
+    && overnightEnd2 == new DateTime(2026, 12, 8, 6, 0, 0));
+Check("全天时段结束于次日 00:00",
+    ScheduleEvaluator.TryGetWindowEnd(new[] { allDay }, new DateTime(2026, 12, 5, 23, 30, 0), out var allDayEnd)
+    && allDayEnd == new DateTime(2026, 12, 6, 0, 0, 0));
+Check("重叠时段取最晚结束",
+    ScheduleEvaluator.TryGetWindowEnd(
+        new[] { weekdayWindow, new TimeWindow { Days = { DayOfWeek.Monday }, Start = "09:00", End = "20:00" } },
+        new DateTime(2026, 12, 7, 10, 0, 0), out var overlapEnd)
+    && overlapEnd == new DateTime(2026, 12, 7, 20, 0, 0));
+Check("时段外无结束时刻",
+    !ScheduleEvaluator.TryGetWindowEnd(new[] { weekdayWindow }, new DateTime(2026, 12, 7, 20, 0, 0), out _));
+
 Console.WriteLine();
 Console.WriteLine($"=== 结果：{passed} 通过，{failed} 失败 ===");
 return failed == 0 ? 0 : 1;
