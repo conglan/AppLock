@@ -4,21 +4,16 @@
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
                  Title="验证时段"
                  Icon="/AppLock.UI;component/app.ico"
-                 Width="560" Height="480"
+                 Width="640" Height="480"
                  ResizeMode="NoResize"
                  WindowStartupLocation="CenterOwner"
                  ExtendsContentIntoTitleBar="True"
                  WindowBackdropType="Mica">
 
-    <ui:FluentWindow.Resources>
-        <ResourceDictionary>
-            <ResourceDictionary.MergedDictionaries>
-                <ui:ThemesDictionary Theme="Dark" />
-                <ui:ControlsDictionary />
-                <ResourceDictionary Source="/AppLock.UI;component/Themes/SharedResources.xaml" />
-            </ResourceDictionary.MergedDictionaries>
-        </ResourceDictionary>
-    </ui:FluentWindow.Resources>
+    <!-- 主题与控件样式由 App.xaml 统一提供。**不要**在这里再合并
+         ThemesDictionary / ControlsDictionary：行容器离开可视树时样式会被
+         重新解析，WPF-UI 的样式动画会抛 ArgumentNullException
+         ("defaultDestinationValue")，表现为删除时段行时弹「发生未处理的错误」。 -->
 
     <Grid>
         <Grid.RowDefinitions>
@@ -47,15 +42,17 @@
                                     BorderThickness="1"
                                     BorderBrush="{DynamicResource ControlElevationBorderBrush}">
                                 <StackPanel>
-                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                        <CheckBox Content="周一" IsChecked="{Binding Mon}" Margin="0,0,12,0" />
-                                        <CheckBox Content="周二" IsChecked="{Binding Tue}" Margin="0,0,12,0" />
-                                        <CheckBox Content="周三" IsChecked="{Binding Wed}" Margin="0,0,12,0" />
-                                        <CheckBox Content="周四" IsChecked="{Binding Thu}" Margin="0,0,12,0" />
-                                        <CheckBox Content="周五" IsChecked="{Binding Fri}" Margin="0,0,12,0" />
-                                        <CheckBox Content="周六" IsChecked="{Binding Sat}" Margin="0,0,12,0" />
-                                        <CheckBox Content="周日" IsChecked="{Binding Sun}" />
-                                    </StackPanel>
+                                    <!-- 用 WrapPanel：窗口较窄/高 DPI 时自动换行，
+                                         否则后面的星期会被容器裁掉（看不到周五~周日） -->
+                                    <WrapPanel Margin="0,0,0,8">
+                                        <CheckBox Content="周一" IsChecked="{Binding Mon}" Margin="0,0,10,4" />
+                                        <CheckBox Content="周二" IsChecked="{Binding Tue}" Margin="0,0,10,4" />
+                                        <CheckBox Content="周三" IsChecked="{Binding Wed}" Margin="0,0,10,4" />
+                                        <CheckBox Content="周四" IsChecked="{Binding Thu}" Margin="0,0,10,4" />
+                                        <CheckBox Content="周五" IsChecked="{Binding Fri}" Margin="0,0,10,4" />
+                                        <CheckBox Content="周六" IsChecked="{Binding Sat}" Margin="0,0,10,4" />
+                                        <CheckBox Content="周日" IsChecked="{Binding Sun}" Margin="0,0,10,4" />
+                                    </WrapPanel>
 
                                     <Grid>
                                         <Grid.ColumnDefinitions>

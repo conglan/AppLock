@@ -1,4 +1,5 @@
-﻿using System.Windows;
+﻿using System.IO;
+using System.Windows;
 using System.Windows.Threading;
 using AppLock.Core.Ipc;
 using AppLock.UI.Services;
@@ -291,9 +292,35 @@ public partial class App : Application
 
     private void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        MessageBox.Show($"发生未处理的错误：\n{e.Exception.Message}", "AppLock",
-            MessageBoxButton.OK, MessageBoxImage.Error);
+        // 弹窗只给结论，完整堆栈落盘：这类异常多半来自 WPF/第三方样式，
+        // 没有堆栈根本无从下手（例如 "defaultDestinationValue" 那次）。
+        string? logPath = WriteCrashLog(e.Exception);
+
+        MessageBox.Show(
+            logPath == null
+                ? $"发生未处理的错误：\n{e.Exception.Message}"
+                : $"发生未处理的错误：\n{e.Exception.Message}\n\n详细信息已写入：\n{logPath}",
+            "AppLock", MessageBoxButton.OK, MessageBoxImage.Error);
         e.Handled = true;
+    }
+
+    /// <summary>
+    /// 把未处理异常的完整堆栈追加到 %TEMP%\AppLock-ui-crash.log。
+    /// UI 以普通权限运行，写不了 ProgramData，只能落在用户临时目录。
+    /// </summary>
+    private static string? WriteCrashLog(Exception exception)
+    {
+        try
+        {
+            string path = Path.Combine(Path.GetTempPath(), "AppLock-ui-crash.log");
+            File.AppendAllText(path,
+                $"==== {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} ====\n{exception}\n\n");
+            return path;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)

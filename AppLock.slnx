@@ -12,5 +12,6 @@
     <Project Path="tests/AppLock.PasswordGuardTest/AppLock.PasswordGuardTest.csproj" />
     <Project Path="tests/AppLock.SecureDesktopTest/AppLock.SecureDesktopTest.csproj" />
     <Project Path="tests/AppLock.SelfTest/AppLock.SelfTest.csproj" />
+    <Project Path="tests/AppLock.UiSmokeTest/AppLock.UiSmokeTest.csproj" />
   </Folder>
 </Solution>
