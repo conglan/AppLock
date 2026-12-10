@@ -461,39 +461,6 @@ public sealed class LockerWorker : BackgroundService
         }
     }
 
-    /// <summary>
-    /// 应用当前若处于验证时段内，输出该时段的结束时刻。
-    /// 判定必须在服务端：UI 与 Launcher 都是普通权限进程，客户端判定可被绕过。
-    /// </summary>
-    private bool TryGetScheduleWindowEnd(ProtectedApp app, out DateTime end)
-    {
-        var windows = app.ScheduleMode switch
-        {
-            ScheduleMode.Disabled => null,
-            ScheduleMode.Custom => app.AllowedWindows,
-            _ => _config.AllowedWindows
-        };
-
-        return ScheduleEvaluator.TryGetWindowEnd(windows, DateTime.Now, out end);
-    }
-
-    /// <summary>按 appKey（文件名去扩展名、小写）找到规则并取时段结束时刻（IFEO 路径用）。</summary>
-    private bool TryGetAppScheduleWindowEnd(string appKey, out DateTime end)
-    {
-        foreach (var app in _config.ProtectedApps)
-        {
-            if (!string.Equals(
-                    Path.GetFileNameWithoutExtension(app.FileName),
-                    appKey,
-                    StringComparison.OrdinalIgnoreCase)) continue;
-
-            return TryGetScheduleWindowEnd(app, out end);
-        }
-
-        end = default;
-        return false;
-    }
-
     private void HandleMatchedProcess(Process p, ProtectedApp rule, string? filePath)
     {
         string appKey = Path.GetFileNameWithoutExtension(rule.FileName).ToLowerInvariant();
@@ -1395,23 +1362,14 @@ public sealed class LockerWorker : BackgroundService
         // 验证成功
         throttle.RecordSuccess();
 
-        // 临时解锁时长。配置为 0 或负数时按 1 分钟处理（UI 已限制最小 1 分钟），
-        // 避免出现「解锁后立刻又要求输入密码」的异常体验。
-        int minutes = Math.Max(1, config.TempUnlockMinutes);
-        DateTimeOffset until = DateTimeOffset.UtcNow.AddMinutes(minutes);
-        string detail = $"有效期 {minutes} 分钟（全局={config.TempUnlockGlobal}）";
+        // 临时解锁时长：命中验证时段则延续到时段结束（时段内只需验证一次），
+        // 否则按配置的分钟数。判定必须在服务端，客户端判定可被绕过。
+        var (until, fromWindow) = ScheduleEvaluator.ResolveUnlockExpiry(config, appKey, DateTime.Now);
 
-        // 命中验证时段：有效期延续到时段结束，实现「时段内只需输入一次密码」。
-        // 全局解锁不做延长——它会放行所有应用，不能按单个应用的时段放大范围。
-        if (!config.TempUnlockGlobal && TryGetAppScheduleWindowEnd(appKey, out DateTime windowEnd))
-        {
-            var windowUntil = new DateTimeOffset(windowEnd);
-            if (windowUntil > until)
-            {
-                until = windowUntil;
-                detail = $"时段内验证，有效期至 {windowEnd:MM-dd HH:mm}";
-            }
-        }
+        string detail = fromWindow
+            ? $"时段内验证，有效期至 {until:MM-dd HH:mm}"
+            : $"有效期 {Math.Max(1, config.TempUnlockMinutes)} 分钟"
+              + (config.TempUnlockGlobal ? "（全局生效）" : "（仅此应用）");
 
         if (config.TempUnlockGlobal)
             _unlockCache["*"] = until;

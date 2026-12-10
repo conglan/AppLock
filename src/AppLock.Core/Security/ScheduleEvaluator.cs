@@ -69,6 +69,58 @@ public static class ScheduleEvaluator
         return true;
     }
 
+    /// <summary>
+    /// 计算一次密码验证后的解锁有效期。
+    ///
+    /// · 命中验证时段 → 延续到时段结束（时段内只需验证一次）；
+    /// · 否则 → now + TempUnlockMinutes（最小 1 分钟）。
+    ///
+    /// 全局解锁只认「全局时段」：它作用于所有应用，若用某个应用的自定义时段
+    /// 来延长，会把其它应用一起放大到那个时段结束。
+    /// 应用级「禁用时段」不延长。返回 <c>fromWindow</c> 供审计日志描述用。
+    /// </summary>
+    public static (DateTimeOffset Until, bool FromWindow) ResolveUnlockExpiry(
+        AppLockConfig config, string appKey, DateTime now)
+    {
+        int minutes = Math.Max(1, config.TempUnlockMinutes);
+        DateTimeOffset until = new DateTimeOffset(now).AddMinutes(minutes);
+
+        var windows = config.TempUnlockGlobal
+            ? config.AllowedWindows
+            : GetAppWindows(config, appKey);
+
+        if (TryGetWindowEnd(windows, now, out DateTime end))
+        {
+            var windowUntil = new DateTimeOffset(end);
+
+            // 时段剩余时间可能比「临时解锁时长」还短，取较晚者，避免缩短。
+            if (windowUntil > until) return (windowUntil, true);
+        }
+
+        return (until, false);
+    }
+
+    /// <summary>按 appKey（文件名去扩展名、忽略大小写）找规则的时段策略。</summary>
+    private static IReadOnlyList<TimeWindow>? GetAppWindows(AppLockConfig config, string appKey)
+    {
+        foreach (var app in config.ProtectedApps)
+        {
+            if (!string.Equals(
+                    Path.GetFileNameWithoutExtension(app.FileName),
+                    appKey,
+                    StringComparison.OrdinalIgnoreCase)) continue;
+
+            return app.ScheduleMode switch
+            {
+                ScheduleMode.Disabled => null,
+                ScheduleMode.Custom => app.AllowedWindows,
+                _ => config.AllowedWindows
+            };
+        }
+
+        return null;
+    }
+
     /// <summary>解析 HH:mm（也接受 H:mm、HH:mm:ss）。</summary>
     public static bool TryParseTime(string? text, out TimeSpan time)
     {

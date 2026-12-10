@@ -152,6 +152,58 @@ Check("重叠时段取最晚结束",
 Check("时段外无结束时刻",
     !ScheduleEvaluator.TryGetWindowEnd(new[] { weekdayWindow }, new DateTime(2026, 12, 7, 20, 0, 0), out _));
 
+// 解锁有效期：全局开关不能短路时段延长（旧版全局解锁固定 10 分钟）
+DateTime monday10 = new(2026, 12, 7, 10, 0, 0);
+
+AppLockConfig MakeConfig(bool global, params ProtectedApp[] apps) => new()
+{
+    TempUnlockMinutes = 10,
+    TempUnlockGlobal = global,
+    AllowedWindows = { new TimeWindow { Days = { DayOfWeek.Monday }, Start = "08:30", End = "18:00" } },
+    ProtectedApps = apps.ToList()
+};
+
+{
+    var cfg = MakeConfig(global: true);
+    var (until, fromWindow) = ScheduleEvaluator.ResolveUnlockExpiry(cfg, "navicat", monday10);
+    Check("全局解锁命中全局时段也延长到 18:00",
+        fromWindow && until == new DateTimeOffset(monday10.Date.AddHours(18)));
+}
+
+{
+    var cfg = MakeConfig(global: false,
+        new ProtectedApp { FileName = "Navicat.exe", ScheduleMode = ScheduleMode.Custom,
+            AllowedWindows = { new TimeWindow { Days = { DayOfWeek.Monday }, Start = "09:00", End = "20:00" } } });
+    var (until, fromWindow) = ScheduleEvaluator.ResolveUnlockExpiry(cfg, "navicat", monday10);
+    Check("单应用解锁用应用自己的时段（到 20:00）",
+        fromWindow && until == new DateTimeOffset(monday10.Date.AddHours(20)));
+}
+
+{
+    var cfg = MakeConfig(global: true,
+        new ProtectedApp { FileName = "Navicat.exe", ScheduleMode = ScheduleMode.Custom,
+            AllowedWindows = { new TimeWindow { Days = { DayOfWeek.Monday }, Start = "09:00", End = "20:00" } } });
+    var (until, fromWindow) = ScheduleEvaluator.ResolveUnlockExpiry(cfg, "navicat", monday10);
+    Check("全局解锁不拿单应用时段放大范围（仍到 18:00）",
+        fromWindow && until == new DateTimeOffset(monday10.Date.AddHours(18)));
+}
+
+{
+    var cfg = MakeConfig(global: false,
+        new ProtectedApp { FileName = "taskmgr.exe", ScheduleMode = ScheduleMode.Disabled });
+    var (until, fromWindow) = ScheduleEvaluator.ResolveUnlockExpiry(cfg, "taskmgr", monday10);
+    Check("应用级禁用时段不延长",
+        !fromWindow && until == new DateTimeOffset(monday10.AddMinutes(10)));
+}
+
+{
+    var cfg = MakeConfig(global: true);
+    DateTime monday1755 = new(2026, 12, 7, 17, 55, 0);
+    var (until, _) = ScheduleEvaluator.ResolveUnlockExpiry(cfg, "navicat", monday1755);
+    Check("时段剩余时间不足时不缩短有效期",
+        until == new DateTimeOffset(monday1755.AddMinutes(10)));
+}
+
 Console.WriteLine();
 Console.WriteLine($"=== 结果：{passed} 通过，{failed} 失败 ===");
 return failed == 0 ? 0 : 1;

@@ -413,7 +413,19 @@
                     </StackPanel>
 
                     <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="0">
-                        <ListView x:Name="LogsListView" Margin="8">
+                        <ListView x:Name="LogsListView" Margin="8"
+                                  BorderThickness="0" Background="Transparent"
+                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <!-- 与受保护应用列表保持一致：行容器不透明才会让卡片背景从行间透出，
+                                 出现深浅不一的色块。Padding/Margin 归零避免行高与卡片留白错位。 -->
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                    <Setter Property="Padding" Value="0" />
+                                    <Setter Property="Margin" Value="0" />
+                                    <Setter Property="MinHeight" Value="0" />
+                                </Style>
+                            </ListView.ItemContainerStyle>
                             <ListView.ItemTemplate>
                                 <DataTemplate>
                                     <Grid Margin="8,4">
