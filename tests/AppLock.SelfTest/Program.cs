@@ -6,6 +6,12 @@ using AppLock.Core.Config;
 using AppLock.Core.Models;
 using AppLock.Core.Security;
 
+// 自测必须写临时目录：ConfigStore 默认指向 C:\ProgramData\AppLock，
+// 曾因在管理员下直跑自测把用户的真实配置（密码/应用/时段）覆盖掉。
+string testDir = Path.Combine(Path.GetTempPath(), "AppLock.SelfTest." + Environment.ProcessId);
+Directory.CreateDirectory(testDir);
+Environment.SetEnvironmentVariable("APPLOCK_DATA_DIR", testDir);
+
 int passed = 0, failed = 0;
 
 void Check(string name, bool condition)
@@ -53,6 +59,7 @@ Check("错误密钥验证失败", !ConfigIntegrity.Verify(content, sig, ConfigIn
 Check("空签名验证失败", !ConfigIntegrity.Verify(content, "", key));
 
 Console.WriteLine("\n=== 4. 配置读写与加密 ===");
+Check("自测写临时目录（不碰真实配置）", ConfigStore.DataDirectory == testDir);
 var config = new AppLockConfig
 {
     PasswordHash = PasswordHasher.Hash("TestPass"),
@@ -206,4 +213,7 @@ AppLockConfig MakeConfig(bool global, params ProtectedApp[] apps) => new()
 
 Console.WriteLine();
 Console.WriteLine($"=== 结果：{passed} 通过，{failed} 失败 ===");
+
+try { Directory.Delete(testDir, recursive: true); } catch { /* 清理失败不影响结果 */ }
+
 return failed == 0 ? 0 : 1;

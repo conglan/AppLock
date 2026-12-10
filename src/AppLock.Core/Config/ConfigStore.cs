@@ -29,9 +29,24 @@ public static class ConfigStore
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    /// <summary>配置目录：C:\ProgramData\AppLock</summary>
-    public static string DataDirectory =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), FolderName);
+    /// <summary>配置目录：默认 C:\ProgramData\AppLock</summary>
+    public static string DataDirectory => ResolveDataDirectory();
+
+    /// <summary>
+    /// 解析配置目录。
+    ///
+    /// 环境变量 APPLOCK_DATA_DIR 仅用于自测隔离：SelfTest 原本直写真实目录，
+    /// 在管理员下运行会把用户的配置（密码、应用列表、时段）覆盖掉。
+    /// 服务/UI/Launcher 正常运行时不设置该变量，行为不变。
+    /// </summary>
+    private static string ResolveDataDirectory()
+    {
+        string? overrideDir = Environment.GetEnvironmentVariable("APPLOCK_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(overrideDir)) return overrideDir;
+
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), FolderName);
+    }
 
     public static string ConfigPath => Path.Combine(DataDirectory, ConfigFileName);
     public static string SignaturePath => Path.Combine(DataDirectory, SignatureFileName);

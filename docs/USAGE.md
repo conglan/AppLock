@@ -432,7 +432,7 @@ Remove-Item -Recurse -Force "$env:ProgramData\AppLock"
 ## 七、测试与验证
 
 ```powershell
-# 核心逻辑自测（64 项断言，需管理员：会写 ProgramData 配置）
+# 核心逻辑自测（65 项断言，写临时目录，不影响已装配置）
 dotnet run --project tests/AppLock.SelfTest
 
 # UI 冒烟测试（真实窗口：验证时段新增/删除行）
