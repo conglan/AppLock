@@ -356,6 +356,41 @@ public partial class PasswordPromptWindow
     /// <summary>供宿主在切回默认桌面后调用。</summary>
     public Task LaunchTargetPublicAsync() => LaunchTargetAsync();
 
+    /// <summary>
+    /// 强制关闭弹窗（超时看门狗专用）。
+    ///
+    /// 为什么必须有它：<see cref="OnClosing"/> 里默认禁止关闭（只允许按钮关闭），
+    /// 看门狗只切桌面不关窗口会把 UI 永远卡在 ShowDialog 的模态循环里，
+    /// 之后启动受保护应用就不会再弹密码框了。
+    /// 语义与「取消」一致，可从任意线程调用。
+    /// </summary>
+    public void ForceClose()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(ForceClose));
+            return;
+        }
+
+        if (_allowClose) return;   // 已在关闭流程中
+
+        try { _ = ServiceClient.CancelAsync(_appKey); } catch { }
+
+        _allowClose = true;
+
+        try
+        {
+            // 模态打开时这一步就会关窗；非模态打开会抛异常，忽略后走 Close()
+            DialogResult = false;
+        }
+        catch
+        {
+            // 忽略：下面 Close() 兜底
+        }
+
+        Close();
+    }
+
     private void ShowError(string message)
     {
         ErrorText.Text = message;

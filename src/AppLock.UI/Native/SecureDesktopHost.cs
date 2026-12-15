@@ -108,15 +108,7 @@ public sealed class SecureDesktopHost : IDisposable
 
             // 启动看门狗：即使主流程卡死，也会在超时后强制切回桌面
             _originalDesktopForWatchdog = originalDesktop;
-            _watchdog = new Timer(_ =>
-            {
-                try
-                {
-                    SwitchBackTo(_originalDesktopForWatchdog);
-                    _dispatcher?.InvokeShutdown();
-                }
-                catch { }
-            }, null, MaxSecureDesktopDuration, Timeout.InfiniteTimeSpan);
+            _watchdog = new Timer(_ => WatchdogExpired(), null, MaxSecureDesktopDuration, Timeout.InfiniteTimeSpan);
 
             // 等待窗口关闭。设置最大超时，防止窗口异常导致永久黑屏。
             bool closed = WaitWithPumping(_closed, MaxSecureDesktopDuration);
@@ -124,6 +116,8 @@ public sealed class SecureDesktopHost : IDisposable
             if (!closed)
             {
                 FailureReason = "密码框超时未关闭，强制切回桌面";
+                RequestWindowClose();
+                Thread.Sleep(500);
                 _dispatcher?.InvokeShutdown();
             }
         }
@@ -165,6 +159,49 @@ public sealed class SecureDesktopHost : IDisposable
         catch
         {
             // 启动失败不影响主流程
+        }
+    }
+
+    /// <summary>
+    /// 看门狗超时：**先关窗口再切桌面**。
+    ///
+    /// 只切桌面不关窗口，会让 UI 卡在 ShowDialog 的模态循环里，
+    /// 之后启动受保护应用就不会再弹密码框（已实际复现过）。
+    /// 窗口关掉后 _closed 置位，主流程会自己切回桌面；
+    /// 3 秒还没关掉才强制切回并结束调度器。
+    /// </summary>
+    private void WatchdogExpired()
+    {
+        try
+        {
+            FailureReason = "密码框超时未关闭，已强制取消";
+            RequestWindowClose();
+
+            if (!_closed.Wait(3000))
+            {
+                SwitchBackTo(_originalDesktopForWatchdog);
+                _dispatcher?.InvokeShutdown();
+            }
+        }
+        catch
+        {
+            // 超时收尾路径，忽略异常
+        }
+    }
+
+    /// <summary>在窗口自己的线程上请求关闭（Closing 里的限制需走 ForceClose）。</summary>
+    private void RequestWindowClose()
+    {
+        try
+        {
+            if (_window is Views.PasswordPromptWindow prompt)
+                prompt.Dispatcher.BeginInvoke(new Action(prompt.ForceClose));
+            else
+                _window?.Dispatcher.BeginInvoke(new Action(() => _window?.Close()));
+        }
+        catch
+        {
+            // 窗口已释放等情况，忽略
         }
     }
 

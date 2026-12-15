@@ -155,6 +155,27 @@ internal static class Program
         CheckFocusHelper();
         CheckVersionText();
         CheckPromptTyping();
+        CheckPromptForceClose();
+    }
+
+    /// <summary>
+    /// 看门狗超时必须能把弹窗关掉。
+    ///
+    /// PasswordPromptWindow 的 Closing 默认禁止关闭（只允许按钮关闭），
+    /// 所以超时路径只能走 ForceClose；若只把桌面切回来不关窗口，
+    /// UI 会永远卡在 ShowDialog 的模态循环里，之后就再也不弹密码框了
+    /// （安全桌面验证时已实际复现）。
+    /// </summary>
+    private static void CheckPromptForceClose()
+    {
+        var prompt = new PasswordPromptWindow("notepad", @"C:\Windows\System32\notepad.exe");
+        prompt.Show();
+        Pump(300);
+
+        prompt.ForceClose();
+        Pump(500);
+
+        Check("超时强制关闭：弹窗能被关掉（不被 Closing 拦住）", !prompt.IsVisible);
     }
 
     /// <summary>
