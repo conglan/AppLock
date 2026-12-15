@@ -22,7 +22,11 @@ public partial class VerifyPasswordWindow
         // 不用 CenterOwner：主窗口可能已隐藏到托盘，此时 WPF 会退化成屏幕左上角。
         Native.DisplayHelper.PositionWindowRoughly(this);
 
-        Loaded += (_, _) => PasswordInput.Focus();
+        Loaded += (_, _) => Native.WindowFocus.FocusInput(this, PasswordInput);
+
+        // 激活晚于 Loaded 时（安全桌面/主窗口已隐藏到托盘）再补一次焦点
+        Activated += (_, _) => Native.WindowFocus.FocusInput(this, PasswordInput);
+
         ContentRendered += (_, _) =>
         {
             if (_positioned) return;
@@ -38,6 +42,46 @@ public partial class VerifyPasswordWindow
     private void OnClosing(object? sender, CancelEventArgs e)
     {
         if (!_allowClose) e.Cancel = true;
+    }
+
+    /// <summary>
+    /// 兜底：窗口已激活但焦点还没落到输入框时，
+    /// 直接把敲进来的字符塞进密码框，避免「必须先点一下输入框」。
+    /// </summary>
+    private void Window_PreviewTextInput(object sender, TextCompositionEventArgs e)
+    {
+        if (PasswordInput.IsKeyboardFocused) return;
+        if (string.IsNullOrEmpty(e.Text) || char.IsControl(e.Text[0])) return;
+
+        Native.WindowFocus.FocusInput(this, PasswordInput);
+        PasswordInput.Password += e.Text;
+        PasswordInput.CaretIndex = PasswordInput.Password.Length;
+        e.Handled = true;
+    }
+
+    /// <summary>兜底：焦点不在输入框时也响应回车 / ESC / 退格。</summary>
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (PasswordInput.IsKeyboardFocused) return;
+
+        switch (e.Key)
+        {
+            case Key.Enter:
+                e.Handled = true;
+                Confirm_Click(sender, e);
+                break;
+
+            case Key.Escape:
+                e.Handled = true;
+                Cancel_Click(sender, e);
+                break;
+
+            case Key.Back:
+                if (PasswordInput.Password.Length > 0)
+                    PasswordInput.Password = PasswordInput.Password[..^1];
+                e.Handled = true;
+                break;
+        }
     }
 
     /// <summary>回车确认，ESC 取消。</summary>

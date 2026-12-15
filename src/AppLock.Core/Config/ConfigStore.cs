@@ -99,11 +99,25 @@ public static class ConfigStore
 
     /// <summary>加载配置。签名无效或文件缺失时返回默认配置。</summary>
     public static AppLockConfig Load()
+        => TryLoad(out var config) == ConfigLoadResult.Ok ? config : new AppLockConfig();
+
+    /// <summary>
+    /// 带原因的加载。
+    ///
+    /// 为什么需要区分「文件不存在」与「校验失败」：
+    ///   · 首次安装（无文件）→ 用默认配置完全正常；
+    ///   · 文件存在但签名不对（写盘与读盘撞在 Replace 间隙、密钥损坏、被篡改）
+    ///     → 绝不能把默认配置当成真配置用下去，否则保护失效、且下一次保存
+    ///       会把默认配置落盘，真配置永久丢失（应用列表全没、开关全回默认）。
+    /// </summary>
+    public static ConfigLoadResult TryLoad(out AppLockConfig config)
     {
+        config = new AppLockConfig();
+
         try
         {
             if (!File.Exists(ConfigPath))
-                return new AppLockConfig();
+                return ConfigLoadResult.Missing;
 
             string json = File.ReadAllText(ConfigPath);
             byte[] key = LoadOrCreateKey();
@@ -111,29 +125,26 @@ public static class ConfigStore
             // 安全要求：签名文件必须存在且有效。
             // 若签名文件被删除，视为配置被篡改，拒绝加载（防止删签名绕过校验）。
             if (!File.Exists(SignaturePath))
-            {
-                return new AppLockConfig();
-            }
+                return ConfigLoadResult.Invalid;
 
             string signature = File.ReadAllText(SignaturePath).Trim();
             if (!ConfigIntegrity.Verify(json, signature, key))
-            {
-                // 签名不匹配：配置被篡改，拒绝加载
-                return new AppLockConfig();
-            }
+                return ConfigLoadResult.Invalid;
 
-            var config = JsonSerializer.Deserialize<AppLockConfig>(json, JsonOptions) ?? new AppLockConfig();
+            var loaded = JsonSerializer.Deserialize<AppLockConfig>(json, JsonOptions);
+            if (loaded == null) return ConfigLoadResult.Invalid;
 
             // 解密敏感字段
-            config.PasswordHash = UnprotectSecret(config.PasswordHash);
-            config.UninstallPasswordHash = UnprotectSecret(config.UninstallPasswordHash);
-            config.ExitPasswordHash = UnprotectSecret(config.ExitPasswordHash);
+            loaded.PasswordHash = UnprotectSecret(loaded.PasswordHash);
+            loaded.UninstallPasswordHash = UnprotectSecret(loaded.UninstallPasswordHash);
+            loaded.ExitPasswordHash = UnprotectSecret(loaded.ExitPasswordHash);
 
-            return config;
+            config = loaded;
+            return ConfigLoadResult.Ok;
         }
         catch
         {
-            return new AppLockConfig();
+            return ConfigLoadResult.Invalid;
         }
     }
 
@@ -286,4 +297,17 @@ public static class ConfigStore
             return false;
         }
     }
+}
+
+/// <summary>配置加载结果。区分「首次没有配置文件」与「文件存在但不可信」。</summary>
+public enum ConfigLoadResult
+{
+    /// <summary>加载成功。</summary>
+    Ok,
+
+    /// <summary>配置文件不存在（首次安装）。</summary>
+    Missing,
+
+    /// <summary>文件存在但签名/内容不可信，不能当成真配置使用。</summary>
+    Invalid
 }

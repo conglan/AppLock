@@ -38,7 +38,8 @@ public partial class App : Application
         AppDomain.CurrentDomain.ProcessExit += (_, _) => Native.SecureDesktopHost.EmergencySwitchBack();
         AppDomain.CurrentDomain.UnhandledException += (_, _) => Native.SecureDesktopHost.EmergencySwitchBack();
 
-        CreateTrayIcon();
+        // 托盘图标不在这里无条件创建：先读「隐藏托盘图标」配置再决定，
+        // 否则先建再隐藏的间隙里会出现图标，读取失败时还会一直留在托盘。
 
         // 通知服务：UI 已启动，恢复「UI 缺失自动拉起」的守护。
         // 不阻塞启动（服务未运行时自然失败，不影响 UI）。
@@ -59,37 +60,59 @@ public partial class App : Application
         _ = ApplyTrayVisibilityAsync();
     }
 
-    /// <summary>读取配置并应用托盘图标可见性。</summary>
+    /// <summary>
+    /// 读取「隐藏托盘图标」配置并应用。
+    ///
+    /// 必须重试：UI 往往比服务先起来（开机自启 / 服务被弹框占用），
+    /// 第一次 GET_CONFIG 会因为管道未就绪而失败。旧实现把失败当成
+    /// 「显示托盘」处理且不再重试，于是隐藏设置时灵时不灵。
+    /// </summary>
     private async Task ApplyTrayVisibilityAsync()
     {
-        try
+        for (int attempt = 0; attempt < 6; attempt++)
         {
             var config = await GetConfigAsync();
-            SetTrayIconVisible(!(config?.HideTrayIcon ?? false));
+            if (config != null)
+            {
+                SetTrayIconVisible(!config.HideTrayIcon);
+                return;
+            }
+
+            await Task.Delay(attempt == 0 ? 500 : 1500);
         }
-        catch
-        {
-            // 读取失败时保持默认（显示托盘）
-        }
+
+        // 长时间拿不到配置：保持默认（显示托盘），否则用户彻底没有入口
+        SetTrayIconVisible(true);
     }
 
     /// <summary>
     /// 设置托盘图标是否可见。
-    /// 隐藏时同时清空右键菜单，避免残留可点击区域。
+    ///
+    /// 隐藏用 Dispose 彻底移除，而不是只改 Visibility：
+    /// TaskbarIcon 在 Explorer 重启后会重新添加图标，只靠 Visibility
+    /// 会出现「藏一阵又冒出来」。
     /// </summary>
     public void SetTrayIconVisible(bool visible)
     {
-        if (_trayIcon == null) return;
-
         Dispatcher.Invoke(() =>
         {
-            _trayIcon.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            if (!visible)
+            {
+                _trayIcon?.Dispose();
+                _trayIcon = null;
+                return;
+            }
+
+            if (_trayIcon != null) return;
+            CreateTrayIcon();
         });
     }
 
     /// <summary>创建托盘图标。关闭主窗口后仍可通过托盘重新打开。</summary>
     private void CreateTrayIcon()
     {
+        if (_trayIcon != null) return;
+
         _trayIcon = new TaskbarIcon
         {
             ToolTipText = "AppLock · 应用锁",
@@ -134,7 +157,7 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// 退出 UI 前必须验证主密码。
+    /// 退出 UI 前必须验证密码。
     ///
     /// 为什么需要验证：
     ///   1. 退出 UI 后，受保护应用被拦截时无人弹密码框 → 用户自己也被锁死
@@ -142,8 +165,10 @@ public partial class App : Application
     ///
     /// 注意：退出 UI **不会**绕过保护（服务在 Session 0 独立运行），
     /// 但会让保护变成「只拦不放」，所以必须验证。
+    ///
+    /// 入口：托盘菜单「退出」与系统集成页的「退出 AppLock 界面」。
     /// </summary>
-    private async Task ExitApplicationAsync()
+    public async Task ExitApplicationAsync()
     {
         // 未设置主密码时无需验证（此时保护本身也不生效）
         var config = await GetConfigAsync();

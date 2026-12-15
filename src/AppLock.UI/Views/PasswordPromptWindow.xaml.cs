@@ -41,6 +41,9 @@ public partial class PasswordPromptWindow
 
         Loaded += OnLoaded;
 
+        // 安全桌面下窗口首次激活可能晚于 Loaded，激活时再补一次焦点
+        Activated += (_, _) => Native.WindowFocus.FocusInput(this, PasswordInput);
+
         // 精确位置放到布局完成后：Loaded 时 HWND 尺寸/位置可能还没稳定
         ContentRendered += OnContentRendered;
 
@@ -58,7 +61,7 @@ public partial class PasswordPromptWindow
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         LoadAppIcon();
-        PasswordInput.Focus();
+        Native.WindowFocus.FocusInput(this, PasswordInput);
     }
 
     private void OnContentRendered(object? sender, EventArgs e)
@@ -197,6 +200,46 @@ public partial class PasswordPromptWindow
         return Path.GetFileNameWithoutExtension(path);
     }
 
+    /// <summary>
+    /// 兜底：窗口已被激活、但键盘焦点还没落到输入框时（安全桌面首次激活偶发），
+    /// 直接把敲进来的字符塞进密码框，避免「必须先点一下输入框才能打字」。
+    /// </summary>
+    private void Window_PreviewTextInput(object sender, TextCompositionEventArgs e)
+    {
+        if (PasswordInput.IsKeyboardFocused) return;
+        if (string.IsNullOrEmpty(e.Text) || char.IsControl(e.Text[0])) return;
+
+        Native.WindowFocus.FocusInput(this, PasswordInput);
+        PasswordInput.Password += e.Text;
+        PasswordInput.CaretIndex = PasswordInput.Password.Length;
+        e.Handled = true;
+    }
+
+    /// <summary>兜底：焦点不在输入框时也响应回车 / ESC / 退格。</summary>
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (PasswordInput.IsKeyboardFocused) return;
+
+        switch (e.Key)
+        {
+            case Key.Enter:
+                e.Handled = true;
+                _ = SubmitAsync();
+                break;
+
+            case Key.Escape:
+                e.Handled = true;
+                Cancel_Click(sender, e);
+                break;
+
+            case Key.Back:
+                if (PasswordInput.Password.Length > 0)
+                    PasswordInput.Password = PasswordInput.Password[..^1];
+                e.Handled = true;
+                break;
+        }
+    }
+
     private void PasswordInput_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
@@ -266,7 +309,7 @@ public partial class PasswordPromptWindow
             }
 
             PasswordInput.Password = string.Empty;
-            PasswordInput.Focus();
+            Native.WindowFocus.FocusInput(this, PasswordInput);
         }
         finally
         {

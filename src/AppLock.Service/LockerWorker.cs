@@ -88,7 +88,20 @@ public sealed class LockerWorker : BackgroundService
     {
         try
         {
-            var loaded = ConfigStore.Load();
+            var result = ConfigStore.TryLoad(out var loaded);
+
+            if (result == ConfigLoadResult.Invalid)
+            {
+                // 关键：文件存在但签名/内容不可信（写盘与热重载撞在 Replace 间隙、密钥损坏、被篡改）。
+                // 此时不能把默认配置当成真配置用：保护会瞬间失效，而且下一次保存
+                // 会把默认配置落盘，真配置（应用列表、开关）永久丢失。
+                // 做法：保留内存中仍然有效的配置，只报警。
+                _logger.LogError("配置文件加载失败（签名或内容不可信），已保留当前配置不覆盖。");
+                if (_config.AuditLoggingEnabled)
+                    AuditLog.Write("CONFIG_LOAD_FAIL", "-", "配置校验失败，保留内存中的旧配置");
+                return;
+            }
+
             _config = loaded;
 
             // 按配置重建失败锁定策略（阈值/冷却时长可能已变更）。
@@ -103,16 +116,15 @@ public sealed class LockerWorker : BackgroundService
             }
 
             _logger.LogInformation(
-                "配置已加载：保护 {Count} 个应用，总开关 {Enabled}，失败阈值 {Max} 次 / 冷却 {Lockout}s。",
-                loaded.ProtectedApps.Count, loaded.ProtectionEnabled,
+                "配置已加载（{Result}）：保护 {Count} 个应用，总开关 {Enabled}，失败阈值 {Max} 次 / 冷却 {Lockout}s。",
+                result, loaded.ProtectedApps.Count, loaded.ProtectionEnabled,
                 loaded.MaxFailedAttempts, loaded.LockoutSeconds);
 
             SyncIfeoIfEnabled();
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "配置加载失败，使用默认配置。");
-            _config = new AppLockConfig();
+            _logger.LogError(ex, "配置加载失败，保留当前配置。");
         }
     }
 

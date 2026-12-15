@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -43,6 +44,12 @@ public partial class MainWindow
     /// </summary>
     private bool _syncingToggles;
 
+    /// <summary>设置页即时保存是否正在进行（用于合并连续改动）。</summary>
+    private bool _autoSaveRunning;
+
+    /// <summary>等待中的即时保存（连续改动期间置位，去抖结束后再落盘）。</summary>
+    private bool _autoSavePending;
+
     /// <summary>
     /// 窗口已隐藏到托盘、界面资源已释放。
     /// 再次显示时需要重新加载数据（见 OnIsVisibleChanged）。
@@ -55,6 +62,8 @@ public partial class MainWindow
         AppsListView.ItemsSource = _apps;
         LogsListView.ItemsSource = _logs;
 
+        ApplyVersionText();
+
         Loaded += OnLoaded;
         Closing += OnClosing;
         IsVisibleChanged += OnIsVisibleChanged;
@@ -62,6 +71,35 @@ public partial class MainWindow
         // 垂直滚动条会占用视图宽度：出现/消失时同步表头右边距，否则固定列会错位
         AppsListView.AddHandler(ScrollViewer.ScrollChangedEvent,
             new ScrollChangedEventHandler((_, _) => UpdateAppsHeaderMargin()));
+    }
+
+    /// <summary>
+    /// 显示程序版本号（左侧导航常驻 + 「关于」页）。
+    ///
+    /// 取的是程序集信息版本，而不是注册表卸载项版本：
+    ///   1. 由 installer\publish.ps1 用 -p:Version 注入，与安装包版本同源
+    ///   2. 直接覆盖二进制（未走安装包）时也能反映真实构建
+    /// </summary>
+    private void ApplyVersionText()
+    {
+        string version = GetAppVersion();
+        NavVersionText.Text = "版本 " + version;
+        VersionText.Text = $"版本 {version} · .NET {Environment.Version.ToString(3)}";
+    }
+
+    private static string GetAppVersion()
+    {
+        var assembly = typeof(MainWindow).Assembly;
+
+        string? informational = assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion;
+
+        // informational 形如 1.1.7+abcdef0（带源码版本后缀），只取版本部分
+        if (!string.IsNullOrWhiteSpace(informational))
+            return informational.Split('+')[0];
+
+        return assembly.GetName().Version?.ToString(3) ?? "未知";
     }
 
     /// <summary>
@@ -160,9 +198,11 @@ public partial class MainWindow
         AppsListView.ItemsSource = _apps;
         LogsListView.ItemsSource = _logs;
 
-        await LoadConfigAsync();
+        await LoadConfigAsync(attempts: 2);
         RefreshApps();
         UpdateStatus();
+
+        if (!_configLoaded) _ = RetryLoadConfigAsync();
     }
 
     /// <summary>
@@ -188,7 +228,8 @@ public partial class MainWindow
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        await LoadConfigAsync();
+        // 开机自启时服务可能尚未就绪：多试几次，避免把默认值当成真实配置显示
+        await LoadConfigAsync(attempts: 3);
         RefreshApps();
         await RefreshLogsAsync();
         UpdateStatus();
@@ -196,7 +237,13 @@ public partial class MainWindow
         // 首次启动强制设置密码，避免出现「无密码保护」的空窗期。
         // 仅在配置成功从服务读取时才提示：若服务未运行，_config 是默认值，
         // 此时提示「首次设置密码」会误导用户（实际可能早已设置过）。
-        if (_configLoaded && !_config.PasswordConfigured)
+        if (!_configLoaded)
+        {
+            _ = RetryLoadConfigAsync();
+            return;
+        }
+
+        if (!_config.PasswordConfigured)
         {
             _ = Dispatcher.BeginInvoke(new Action(PromptFirstTimePassword));
         }
@@ -240,10 +287,21 @@ public partial class MainWindow
     /// <summary>
     /// 从服务读取配置（UI 以普通权限运行，无法直接读 ProgramData）。
     /// 服务不可用时回退到本地读取（仅开发/管理员场景有效）。
+    ///
+    /// 必须重试：UI 往往比服务先起来（开机自启），首次 IPC 会因管道未就绪
+    /// 而失败。旧实现只读一次，失败后 _config 就一直是**默认值**，
+    /// 界面把「临时解锁对所有应用生效」等默认值当真值显示，
+    /// 看起来就像是「设置自己又变回去了」。
     /// </summary>
-    private async Task LoadConfigAsync()
+    private async Task<bool> LoadConfigAsync(int attempts = 1)
     {
-        string? json = await ServiceClient.GetConfigAsync();
+        string? json = null;
+        for (int i = 0; i < Math.Max(1, attempts); i++)
+        {
+            json = await ServiceClient.GetConfigAsync();
+            if (!string.IsNullOrEmpty(json)) break;
+            if (i < attempts - 1) await Task.Delay(500 * (i + 1));
+        }
 
         _configLoaded = false;
 
@@ -295,6 +353,52 @@ public partial class MainWindow
         RefreshTrustedParents();
 
         PasswordStatusText.Text = _config.PasswordConfigured ? "已设置密码" : "尚未设置密码，请先设置";
+
+        return _configLoaded;
+    }
+
+    /// <summary>
+    /// 服务比 UI 晚启动时，后台补读配置并刷新界面。
+    /// 否则界面会长期停留在默认值（开关看起来全是“开”），而实际配置并非如此。
+    /// </summary>
+    private async Task RetryLoadConfigAsync()
+    {
+        for (int i = 0; i < 6 && !_configLoaded; i++)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2 * (i + 1)));
+            if (_configLoaded) return;
+
+            if (!await LoadConfigAsync()) continue;
+
+            RefreshApps();
+            UpdateStatus();
+            RefreshSystemStatus();
+
+            // 托盘可见性也依赖配置，这里同步一次
+            if (Application.Current is App app)
+                app.SetTrayIconVisible(!_config.HideTrayIcon);
+
+            // 首次启动的密码引导也需要在拿到真配置后再判定
+            if (!_config.PasswordConfigured) PromptFirstTimePassword();
+        }
+    }
+
+    /// <summary>
+    /// 把「设置」页控件上的当前值采集进 _config。
+    ///
+    /// 关键：任何保存路径（切保护总开关、增删应用、改时段…）推送前都必须先采集。
+    /// 否则用户在设置页拨动了开关却没点「保存设置」，随后任意一次其它保存
+    /// 都会把 _config 里**旧的**值重新落盘，表现为「明明关掉了，重启后又变回打开」。
+    /// </summary>
+    private void CollectSettingsFromUi()
+    {
+        _config.TempUnlockMinutes = (int)(UnlockMinutesBox.Value ?? 10);
+        _config.TempUnlockGlobal = GlobalUnlockToggle.IsChecked == true;
+        _config.MaxFailedAttempts = (int)(MaxAttemptsBox.Value ?? 5);
+        _config.LockoutSeconds = (int)(LockoutSecondsBox.Value ?? 60);
+        _config.PollingIntervalMs = (int)(PollingBox.Value ?? 300);
+        _config.AuditLoggingEnabled = AuditToggle.IsChecked == true;
+        _config.AllowedWindows = _allowedWindows.Select(w => w.Clone()).ToList();
     }
 
     /// <summary>
@@ -304,16 +408,22 @@ public partial class MainWindow
     /// 安全前提：配置必须已成功从服务读取（_configLoaded）。
     /// 否则 _config 只是默认值，回写会抹掉磁盘上的真实配置。
     /// </summary>
-    private async Task<bool> PushConfigAsync()
+    private async Task<bool> PushConfigAsync(bool silent = false)
     {
         if (!_configLoaded)
         {
-            MessageBox.Show(
-                "无法连接到 AppLock 服务，配置未保存。\n\n" +
-                "请确认服务已安装并正在运行，然后点击「刷新」重新加载配置。",
-                "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (!silent)
+            {
+                MessageBox.Show(
+                    "无法连接到 AppLock 服务，配置未保存。\n\n" +
+                    "请确认服务已安装并正在运行，然后点击「刷新」重新加载配置。",
+                    "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
             return false;
         }
+
+        // 推送前先把界面上的真实值采集一遍，避免「改了没点保存」的值被旧值覆盖
+        CollectSettingsFromUi();
 
         try
         {
@@ -467,26 +577,71 @@ public partial class MainWindow
 
     private async void RefreshApps_Click(object sender, RoutedEventArgs e)
     {
-        await LoadConfigAsync();
+        await LoadConfigAsync(attempts: 2);
         RefreshApps();
+        UpdateStatus();
     }
 
     // ───────────────────────── 设置 ─────────────────────────
 
-    private async void SaveSettings_Click(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 从设置页退出 AppLock（需验证密码）。
+    ///
+    /// 托盘图标被隐藏时托盘菜单里的「退出」就没了，必须保留一个不依赖托盘的入口，
+    /// 否则用户只能去任务管理器结束进程。
+    /// </summary>
+    private async void ExitApplication_Click(object sender, RoutedEventArgs e)
     {
-        _config.TempUnlockMinutes = (int)(UnlockMinutesBox.Value ?? 10);
-        _config.TempUnlockGlobal = GlobalUnlockToggle.IsChecked == true;
-        _config.MaxFailedAttempts = (int)(MaxAttemptsBox.Value ?? 5);
-        _config.LockoutSeconds = (int)(LockoutSecondsBox.Value ?? 60);
-        _config.PollingIntervalMs = (int)(PollingBox.Value ?? 300);
-        _config.AuditLoggingEnabled = AuditToggle.IsChecked == true;
-        _config.AllowedWindows = _allowedWindows.Select(w => w.Clone()).ToList();
+        if (Application.Current is App app) await app.ExitApplicationAsync();
+    }
 
-        bool pushed = await PushConfigAsync();
-        MessageBox.Show(pushed ? "设置已保存并生效。" : "保存失败：服务未响应（请确认服务正在运行）。",
-            "AppLock", MessageBoxButton.OK,
-            pushed ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    /// <summary>设置页的数字项变更（解锁时长/失败阈值/冷却/扫描间隔）。</summary>
+    private void SettingsNumber_Changed(object sender, Wpf.Ui.Controls.NumberBoxValueChangedEventArgs e)
+    {
+        if (!IsLoaded || _syncingToggles) return;
+        _ = AutoSaveSettingsAsync();
+    }
+
+    /// <summary>设置页的开关变更（审计日志）。</summary>
+    private void SettingsToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _syncingToggles) return;
+        _ = AutoSaveSettingsAsync();
+    }
+
+    /// <summary>
+    /// 设置页即时保存：连续改动（按住数字框微调按钮、快速连续切换开关）
+    /// 合并成一次落盘。
+    ///
+    /// 400ms 内没有新的改动才真正推送：避免每一下按键都重写 config.json，
+    /// 从而频繁触服务端热重载与审计日志刷屏。
+    /// </summary>
+    private async Task AutoSaveSettingsAsync()
+    {
+        if (_autoSaveRunning)
+        {
+            _autoSavePending = true;
+            return;
+        }
+
+        _autoSaveRunning = true;
+        try
+        {
+            do
+            {
+                _autoSavePending = false;
+                await Task.Delay(400);
+            }
+            while (_autoSavePending);
+
+            // silent：不弹框，失败只改状态栏，避免连续修改时被弹窗打断
+            if (!await PushConfigAsync(silent: true))
+                StatusText.Text = "保存失败：服务未响应";
+        }
+        finally
+        {
+            _autoSaveRunning = false;
+        }
     }
 
     // ───────────────────────── 免密放行时段 ─────────────────────────
@@ -622,6 +777,36 @@ public partial class MainWindow
         _config.ProtectionEnabled = ProtectionToggle.IsChecked == true;
         UpdateStatus();
         await PushConfigAsync();
+    }
+
+    /// <summary>
+    /// 「临时解锁对所有应用生效」即时保存。
+    ///
+    /// 以前只有点「保存设置」才落盘：用户拨动开关后直接关窗，或顺手改了别的设置，
+    /// 服务端保存的仍是旧值，下次启动读回来的就是「已打开」。
+    /// </summary>
+    private async void GlobalUnlockToggle_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _syncingToggles) return;
+
+        bool global = GlobalUnlockToggle.IsChecked == true;
+        CollectSettingsFromUi();
+
+        if (await PushConfigAsync(silent: true)) return;
+
+        // 保存失败：回滚开关，避免界面显示与实际配置不一致
+        _syncingToggles = true;
+        try
+        {
+            GlobalUnlockToggle.IsChecked = !global;
+        }
+        finally
+        {
+            _syncingToggles = false;
+        }
+
+        _config.TempUnlockGlobal = !global;
+        StatusText.Text = "保存失败：服务未响应";
     }
 
     private async void ChangePassword_Click(object sender, RoutedEventArgs e)

@@ -82,10 +82,49 @@ Check("加载后密码可验证", PasswordHasher.Verify("TestPass", loaded.Passw
 Check("加载后卸载密码可验证", PasswordHasher.Verify("UninstallPass", loaded.UninstallPasswordHash));
 Check("加载后其他字段正确", loaded.TempUnlockMinutes == 15);
 
+// CloneForPersist 是手写字段拷贝，新增开关极容易漏掉（曾发生配置保存后新字段丢失）。
+// 这里把所有会影响行为的开关都翻成非默认值，确保 Save→Load 后原样回来。
+var toggles = new AppLockConfig
+{
+    TempUnlockGlobal = false,
+    ProtectionEnabled = false,
+    AuditLoggingEnabled = false,
+    IfeoEnabled = true,
+    UseSecureDesktop = true,
+    HideTrayIcon = true,
+    TempUnlockMinutes = 0,
+    MaxFailedAttempts = 3,
+    LockoutSeconds = 90,
+    PollingIntervalMs = 500
+};
+ConfigStore.Save(toggles);
+var togglesBack = ConfigStore.Load();
+Check("Save→Load 保留 TempUnlockGlobal", !togglesBack.TempUnlockGlobal);
+Check("Save→Load 保留 HideTrayIcon", togglesBack.HideTrayIcon);
+Check("Save→Load 保留 UseSecureDesktop", togglesBack.UseSecureDesktop);
+Check("Save→Load 保留 IfeoEnabled", togglesBack.IfeoEnabled);
+Check("Save→Load 保留 ProtectionEnabled", !togglesBack.ProtectionEnabled);
+Check("Save→Load 保留 AuditLoggingEnabled", !togglesBack.AuditLoggingEnabled);
+Check("Save→Load 保留 TempUnlockMinutes", togglesBack.TempUnlockMinutes == 0);
+Check("Save→Load 保留失败阈值", togglesBack.MaxFailedAttempts == 3 && togglesBack.LockoutSeconds == 90);
+Check("Save→Load 保留扫描间隔", togglesBack.PollingIntervalMs == 500);
+
+// 后续篡改检测用到的是第一次保存的内容，重新写回
+ConfigStore.Save(config);
+rawJson = File.ReadAllText(ConfigStore.ConfigPath);
+
 Console.WriteLine("\n=== 5. 配置篡改检测 ===");
 File.WriteAllText(ConfigStore.ConfigPath, rawJson.Replace("\"TempUnlockMinutes\": 15", "\"TempUnlockMinutes\": 999"));
 var tampered = ConfigStore.Load();
 Check("篡改后回退默认配置", tampered.TempUnlockMinutes == 10);
+Check("篡改能被识别为 Invalid（服务据此保留旧配置）",
+    ConfigStore.TryLoad(out _) == ConfigLoadResult.Invalid);
+
+// 删签名同样视为不可信，而不是「首次安装」
+File.Delete(ConfigStore.SignaturePath);
+Check("删签名识别为 Invalid", ConfigStore.TryLoad(out _) == ConfigLoadResult.Invalid);
+File.Delete(ConfigStore.ConfigPath);
+Check("无配置文件识别为 Missing", ConfigStore.TryLoad(out _) == ConfigLoadResult.Missing);
 
 Console.WriteLine("\n=== 6. 文件哈希缓存 ===");
 string selfExe = Environment.ProcessPath ?? "";

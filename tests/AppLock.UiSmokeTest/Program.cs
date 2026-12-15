@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Markup;
 using System.Windows.Threading;
@@ -149,5 +151,181 @@ internal static class Program
         }
 
         editor.Close();
+
+        CheckFocusHelper();
+        CheckVersionText();
+        CheckPromptTyping();
+    }
+
+    /// <summary>
+    /// 真场景模拟：密码弹窗由**后台进程**弹出（本进程），弹之前先让别的窗口占着前台，
+    /// 然后不点鼠标，直接模拟键盘输入 —— 字必须进得了密码框。
+    ///
+    /// 这正是用户报的缺陷：弹窗带着光标出现，但敲键盘没反应，点一下才好。
+    /// 根因是窗口没成为**系统前台窗口**（IsActive 为真不等于按键会送进来），
+    /// 所以这里同时断言「窗口拿到前台」与「模拟输入的字确实进了密码框」。
+    /// 只断言控件 Focused 是拦不住这个缺陷的（那时 Focused 已为 true）。
+    /// </summary>
+    private static void CheckPromptTyping()
+    {
+        // 先让记事本占住前台，充当「用户刚点的那个应用」
+        Process? distractor = null;
+        try
+        {
+            distractor = Process.Start("notepad.exe");
+        }
+        catch
+        {
+            // 记事本起不来也不影响用例：此时前台是别的窗口
+        }
+        Pump(800);
+
+        var prompt = new PasswordPromptWindow("notepad", @"C:\Windows\System32\notepad.exe");
+        prompt.Show();
+
+        // 给 WindowFocus 的重试留时间（前台锁 + 激活约 120~600ms）
+        Pump(900);
+
+        bool foreground = AppLock.UI.Native.WindowFocus.IsForeground(prompt);
+        Check("密码弹窗能拿到系统前台窗口", foreground);
+
+        // 前台不是我们就别模拟输入了：字会落到别的程序里（比如记事本）
+        if (foreground)
+        {
+            var box = prompt.FindName("PasswordInput") as Wpf.Ui.Controls.PasswordBox;
+            Console.WriteLine(
+                $"  诊断: focused={System.Windows.Input.Keyboard.FocusedElement?.GetType().Name} " +
+                $"boxFocused={box?.IsKeyboardFocused} active={prompt.IsActive} size={Marshal.SizeOf<INPUT>()}");
+
+            uint sent = SendUnicode("x7q");
+            Pump(400);
+
+            Console.WriteLine($"  诊断: SendInput 成功发送 {sent} 个事件，Password=\"{box?.Password}\"");
+            Check("弹窗后不点鼠标，键盘输入直接进密码框", box?.Password == "x7q");
+        }
+
+        // 不能走 Esc：Cancel_Click 会设 DialogResult，非模态窗口会抛异常
+        prompt.Hide();
+        Pump(100);
+
+        if (distractor is { HasExited: false }) distractor.Kill();
+    }
+
+    private const uint INPUT_KEYBOARD = 1;
+    private const uint KEYEVENTF_KEYUP = 0x2;
+    private const uint KEYEVENTF_UNICODE = 0x4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public InputUnion U;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        // 必须是最大的那个成员：x64 上 sizeof(INPUT) 必须是 40，
+        // 否则 SendInput 直接返回 0（ERROR_INVALID_PARAMETER），什么都发不出去。
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    /// <summary>逐字符模拟键盘（Unicode 方式），与真人敲键走同一条投递路径。返回成功发送的事件数。</summary>
+    private static uint SendUnicode(string text)
+    {
+        uint sent = 0;
+        foreach (char c in text)
+        {
+            var inputs = new[]
+            {
+                new INPUT
+                {
+                    type = INPUT_KEYBOARD,
+                    U = new InputUnion { ki = new KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE } }
+                },
+                new INPUT
+                {
+                    type = INPUT_KEYBOARD,
+                    U = new InputUnion
+                    {
+                        ki = new KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP }
+                    }
+                }
+            };
+
+            sent += SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            Thread.Sleep(40);
+        }
+
+        return sent;
+    }
+
+    /// <summary>
+    /// 主窗口必须显示版本号（左侧导航常驻 + 「关于」页）。
+    ///
+    /// 版本取程序集信息版本，由 installer\publish.ps1 用 -p:Version 注入；
+    /// 写死占位符或 build 时漏注入，这里会直接暴露。
+    /// </summary>
+    private static void CheckVersionText()
+    {
+        var main = new AppLock.UI.MainWindow();
+
+        static string? Text(Window w, string name)
+            => (w.FindName(name) as System.Windows.Controls.TextBlock)?.Text;
+
+        string? nav = Text(main, "NavVersionText");
+        string? about = Text(main, "VersionText");
+
+        Check("左侧导航显示版本号", nav is not null && nav.StartsWith("版本 ") && !nav.Contains('—'));
+        Check("关于页显示版本号", about is not null && about.StartsWith("版本 ") && !about.Contains('—'));
+    }
+
+    /// <summary>
+    /// 密码弹窗「出现就能直接输入」依赖 WindowFocus 把窗口真正推到前台并聚焦输入框。
+    ///
+    /// 只看控件有没有焦点不够：窗口未被激活时 WPF 的 Keyboard.FocusedElement 也会
+    /// 等于输入框（光标照闪），但系统仍把按键投递给别的前台窗口，于是敲键盘无反应。
+    /// </summary>
+    private static void CheckFocusHelper()
+    {
+        var host = new Window { Width = 300, Height = 160, Title = "focus-probe" };
+        var box = new System.Windows.Controls.PasswordBox();
+        host.Content = box;
+
+        host.Show();
+        AppLock.UI.Native.WindowFocus.FocusInput(host, box);
+        Pump(400);
+
+        Check("WindowFocus 能把键盘焦点落到输入框",
+            ReferenceEquals(System.Windows.Input.Keyboard.FocusedElement, box)
+            && host.IsActive);
+
+        host.Close();
+        Pump(100);
     }
 }

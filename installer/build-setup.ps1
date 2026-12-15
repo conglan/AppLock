@@ -20,7 +20,7 @@ Set-Location $root
 
 # ───────── 1. 发布 ─────────
 Write-Host "=== 1. 发布程序 ===" -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot "publish.ps1")
+& (Join-Path $PSScriptRoot "publish.ps1") -Version $Version
 if ($LASTEXITCODE -ne 0) { throw "发布失败" }
 
 # ───────── 2. 定位 ISCC.exe ─────────

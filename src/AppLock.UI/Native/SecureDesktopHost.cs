@@ -102,6 +102,10 @@ public sealed class SecureDesktopHost : IDisposable
 
         try
         {
+            // 窗口是在 SwitchDesktop 之前创建的，切换后它才可能真正拿到前台。
+            // 这里让窗口线程重新激活一次，密码框才能真正接收键盘输入。
+            _dispatcher?.BeginInvoke(new Action(() => _window?.Activate()));
+
             // 启动看门狗：即使主流程卡死，也会在超时后强制切回桌面
             _originalDesktopForWatchdog = originalDesktop;
             _watchdog = new Timer(_ =>

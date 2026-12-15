@@ -18,6 +18,8 @@ using AppLock.Core.SystemIntegration;
 // 本程序为 WinExe（无控制台），避免 IFEO 启动时闪现黑窗；
 // 错误信息通过 MessageBox 呈现。
 
+const uint ASFW_ANY = 0xFFFFFFFF;
+
 if (args.Length == 0)
 {
     ShowError("用法：AppLock.Launcher.exe <目标程序路径> [参数...]");
@@ -35,6 +37,12 @@ if (!File.Exists(targetPath))
 
 string appKey = Path.GetFileNameWithoutExtension(targetPath).ToLowerInvariant();
 
+// 本进程由资源管理器（当时的前台进程）创建，因此拥有「设置前台窗口」的权限。
+// 密码框是由另一个后台进程（AppLock.UI）弹出的，它自己抢不到前台，
+// 键盘输入就会丢给前台窗口 —— 表现就是「有光标但打不进字」。
+// 这里把前台权限敞给所有进程，UI 就能合法把弹窗拿到前台。
+AllowSetForegroundWindow(ASFW_ANY);
+
 // 请求服务认证。返回：
 //   SUCCESS → 已解锁，直接启动目标
 //   PENDING → 已触发弹窗，退出等待 UI 启动（避免 IFEO 递归）
@@ -44,7 +52,8 @@ var (approved, pending) = await RequestApprovalAsync(appKey, targetPath);
 if (pending)
 {
     // 服务已弹出密码框，UI 认证通过后会自行启动目标。
-    // 这里必须退出，否则会再次触发 IFEO 形成死循环。
+    // 也可能服务稍后才通知 UI，这里再敞一次前台权限再退出。
+    AllowSetForegroundWindow(ASFW_ANY);
     return 0;
 }
 
@@ -80,6 +89,9 @@ static void ShowError(string message)
 
 [DllImport("user32.dll", CharSet = CharSet.Unicode)]
 static extern int NativeMessageBox(IntPtr hWnd, string text, string caption, uint type);
+
+[DllImport("user32.dll")]
+static extern bool AllowSetForegroundWindow(uint dwProcessId);
 
 static async Task<string> RequestLaunchAsync(string targetPath)
 {

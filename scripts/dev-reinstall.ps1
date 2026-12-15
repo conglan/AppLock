@@ -3,6 +3,10 @@
 
 $ErrorActionPreference = 'Continue'
 $root = 'd:\sr01987\024979\Github\AppLock'
+
+# 从安装目录以外的位置运行：安装目录被当前目录占住时，
+# RestartManager 会把本进程当成「正在使用待替换文件」而中止安装。
+Set-Location $env:TEMP
 $setup = Get-ChildItem (Join-Path $root 'installer\output') -Filter 'AppLock-Setup-*.exe' |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
@@ -26,7 +30,7 @@ Get-Process AppLock.UI, AppLock.Service, AppLock.Launcher -ErrorAction SilentlyC
 Start-Sleep -Seconds 2
 
 "=== 2. 覆盖安装 ===" | Out-File $log -Append -Encoding utf8
-$argList = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`" /LOG=`"$dir\install.log`""
+$argList = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /FORCECLOSEAPPLICATIONS /DIR=`"$dir`" /LOG=`"$dir\install.log`""
 $p = Start-Process -FilePath $setup.FullName -ArgumentList $argList -Wait -PassThru
 "ExitCode=$($p.ExitCode)" | Out-File $log -Append -Encoding utf8
 
