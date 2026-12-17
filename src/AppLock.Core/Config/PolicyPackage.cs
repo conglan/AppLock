@@ -27,7 +27,16 @@ public sealed class PolicyPackage
     public List<TimeWindow> AllowedWindows { get; set; } = new();
     public List<string> TrustedParents { get; set; } = new();
 
-    public static PolicyPackage FromConfig(AppLockConfig config) => new()
+    public static PolicyPackage FromConfig(
+        AppLockConfig config, IEnumerable<ProtectedApp>? apps = null)
+    {
+        IEnumerable<ProtectedApp>? rawApps = apps ?? config.ProtectedApps;
+        var sourceApps = (rawApps ?? Enumerable.Empty<ProtectedApp>())
+            .Where(a => a != null)
+            .Select(a => a.Clone())
+            .ToList();
+
+        return new PolicyPackage
     {
         FormatVersion = CurrentFormatVersion,
         Product = ProductName,
@@ -46,10 +55,7 @@ public sealed class PolicyPackage
             UseSecureDesktop = config.UseSecureDesktop,
             HideTrayIcon = config.HideTrayIcon
         },
-        ProtectedApps = (config.ProtectedApps ?? new List<ProtectedApp>())
-            .Where(a => a != null)
-            .Select(a => a.Clone())
-            .ToList(),
+        ProtectedApps = sourceApps,
         AllowedWindows = (config.AllowedWindows ?? new List<TimeWindow>())
             .Where(w => w != null)
             .Select(w => w.Clone())
@@ -59,6 +65,7 @@ public sealed class PolicyPackage
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList()
     };
+    }
 
     /// <summary>校验策略包。错误信息面向用户可读。</summary>
     public bool TryValidate(out string error)

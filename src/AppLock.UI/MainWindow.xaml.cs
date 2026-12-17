@@ -1038,11 +1038,29 @@ public partial class MainWindow
 
         try
         {
-            var package = PolicyPackage.FromConfig(_config);
+            var selectedApps = AppsListView.SelectedItems.Cast<ProtectedApp>().ToList();
+            bool exportSelectedOnly = false;
+            if (selectedApps.Count > 0)
+            {
+                var scope = MessageBox.Show(
+                    $"当前选中 {selectedApps.Count} 个应用。\n\n" +
+                    "是：仅导出选中应用。\n" +
+                    "否：导出全部受保护应用。\n" +
+                    "取消：停止导出。",
+                    "导出范围", MessageBoxButton.YesNoCancel,
+                    MessageBoxImage.Question, MessageBoxResult.No);
+
+                if (scope == MessageBoxResult.Cancel) return;
+                exportSelectedOnly = scope == MessageBoxResult.Yes;
+            }
+
+            var package = PolicyPackage.FromConfig(
+                _config, exportSelectedOnly ? selectedApps : null);
             string json = JsonSerializer.Serialize(package, ConfigStore.JsonOptions);
             await File.WriteAllTextAsync(dialog.FileName, json, new UTF8Encoding(false));
             PolicyStatusText.Text =
-                $"已导出 {package.ProtectedApps.Count} 个应用，未包含任何密码。";
+                $"已导出 {package.ProtectedApps.Count} 个应用" +
+                $"{(exportSelectedOnly ? "（选中应用）" : string.Empty)}，未包含任何密码。";
         }
         catch (Exception ex)
         {

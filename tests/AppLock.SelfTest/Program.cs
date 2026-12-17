@@ -301,6 +301,11 @@ var policyPackage = PolicyPackage.FromConfig(policySource);
 Check("策略包校验通过", policyPackage.TryValidate(out _));
 string policyJson = JsonSerializer.Serialize(policyPackage, ConfigStore.JsonOptions);
 Check("策略包不含密码哈希", !policyJson.Contains("PasswordHash", StringComparison.OrdinalIgnoreCase));
+var selectedPolicyPackage = PolicyPackage.FromConfig(
+    policySource, new[] { policySource.ProtectedApps[0] });
+Check("策略包支持仅导出选中应用",
+    selectedPolicyPackage.ProtectedApps.Count == 1 &&
+    selectedPolicyPackage.ProtectedApps[0].FileName == "policy.exe");
 
 var policyTarget = new AppLockConfig
 {
