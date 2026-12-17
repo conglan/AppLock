@@ -450,6 +450,26 @@
 
                         <Border Style="{StaticResource CardBorder}">
                             <StackPanel>
+                                <TextBlock Text="密码恢复码" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
+                                           Text="恢复码只用于忘记主密码时重置密码，是一次性凭据。请离线保存，不要和密码放在一起。" />
+                                <StackPanel Orientation="Horizontal">
+                                    <ui:Button Content="生成恢复码" Icon="{ui:SymbolIcon Key24}"
+                                               Appearance="Primary" Click="GenerateRecoveryCode_Click"
+                                               Margin="0,0,8,0" />
+                                    <ui:Button Content="使用恢复码重置密码" Icon="{ui:SymbolIcon ArrowClockwise24}"
+                                               Appearance="Secondary" Click="RecoverPassword_Click"
+                                               Margin="0,0,8,0" />
+                                    <ui:Button Content="清除恢复码" Icon="{ui:SymbolIcon Delete24}"
+                                               Appearance="Secondary" Click="ClearRecoveryCode_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="RecoveryCodeStatusText" Style="{StaticResource HintText}"
+                                           Margin="0,8,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
                                 <TextBlock Text="兼容性检查" Style="{StaticResource SectionTitle}" />
                                 <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
                                            Text="检查系统版本、会话、权限、服务、配置连接和安全桌面 API，不影响当前配置。" />

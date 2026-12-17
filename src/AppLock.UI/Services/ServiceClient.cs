@@ -150,6 +150,36 @@ public static class ServiceClient
             token);
     }
 
+    public static async Task<string> SetRecoveryCodeAsync(
+        string authorizationToken, string recoveryHash, CancellationToken token = default)
+    {
+        return await SendCommandAsync(
+            IpcMessage.Encode(
+                IpcCommands.SetRecoveryCode,
+                authorizationToken,
+                IpcMessage.EncodePassword(recoveryHash)),
+            token);
+    }
+
+    public static async Task<string> ClearRecoveryCodeAsync(
+        string authorizationToken, CancellationToken token = default)
+    {
+        return await SendCommandAsync(
+            IpcMessage.Encode(IpcCommands.ClearRecoveryCode, authorizationToken),
+            token);
+    }
+
+    public static async Task<string> RecoverPasswordAsync(
+        string recoveryCode, string newHash, CancellationToken token = default)
+    {
+        return await SendCommandAsync(
+            IpcMessage.Encode(
+                IpcCommands.RecoverPassword,
+                IpcMessage.EncodePassword(recoveryCode),
+                IpcMessage.EncodePassword(newHash)),
+            token);
+    }
+
     /// <summary>启用/禁用 IFEO（由服务以 SYSTEM 权限执行）。</summary>
     public static async Task<string> SetIfeoAsync(
         bool enable, string authorizationToken, CancellationToken token = default)

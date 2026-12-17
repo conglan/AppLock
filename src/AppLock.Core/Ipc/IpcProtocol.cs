@@ -66,6 +66,15 @@ public static class IpcCommands
     /// </summary>
     public const string SetExitPassword = "SET_EXIT_PASSWORD";
 
+    /// <summary>设置主密码恢复码：SET_RECOVERY_CODE|settingsToken|base64(recoveryHash)</summary>
+    public const string SetRecoveryCode = "SET_RECOVERY_CODE";
+
+    /// <summary>清除主密码恢复码：CLEAR_RECOVERY_CODE|settingsToken</summary>
+    public const string ClearRecoveryCode = "CLEAR_RECOVERY_CODE";
+
+    /// <summary>使用一次性恢复码重置主密码：RECOVER_PASSWORD|base64(recoveryCode)|base64(newHash)</summary>
+    public const string RecoverPassword = "RECOVER_PASSWORD";
+
     /// <summary>Launcher 请求弹窗认证：REQUEST_PROMPT|appKey|targetPath</summary>
     public const string RequestPrompt = "REQUEST_PROMPT";
 

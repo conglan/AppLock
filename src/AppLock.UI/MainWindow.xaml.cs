@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -1508,6 +1509,10 @@ public partial class MainWindow
         ExitPasswordStatusText.Text = _config.ExitPasswordConfigured
             ? "已设置独立退出密码"
             : "未设置（退出时验证主密码）";
+
+        RecoveryCodeStatusText.Text = _config.RecoveryCodeConfigured
+            ? "已设置恢复码（成功恢复后自动失效）"
+            : "未设置恢复码";
     }
 
     private async void RunCompatibilityCheck_Click(object sender, RoutedEventArgs e)
@@ -1969,6 +1974,125 @@ public partial class MainWindow
         else
         {
             MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async void GenerateRecoveryCode_Click(object sender, RoutedEventArgs e)
+    {
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
+        byte[] random = RandomNumberGenerator.GetBytes(16);
+        string hex = Convert.ToHexString(random);
+        string recoveryCode = string.Join(
+            "-", Enumerable.Range(0, 8).Select(i => hex.Substring(i * 4, 4)));
+
+        string response = await ServiceClient.SetRecoveryCodeAsync(
+            SettingsSession.Token, PasswordHasher.Hash(recoveryCode));
+
+        if (response == IpcResponses.Unauthorized)
+        {
+            SettingsSession.Clear();
+            if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+            response = await ServiceClient.SetRecoveryCodeAsync(
+                SettingsSession.Token, PasswordHasher.Hash(recoveryCode));
+        }
+
+        if (response == IpcResponses.Success)
+        {
+            _config.RecoveryCodeConfigured = true;
+            RefreshSystemStatus();
+            MessageBox.Show(
+                "恢复码已生成。恢复码只显示这一次，请离线妥善保存，不要和主密码放在一起：\n\n" +
+                recoveryCode,
+                "AppLock · 恢复码",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+        else
+        {
+            MessageBox.Show("生成恢复码失败：服务未响应或授权无效。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async void ClearRecoveryCode_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_config.RecoveryCodeConfigured)
+        {
+            MessageBox.Show("当前未设置恢复码。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+        if (MessageBox.Show("确定清除恢复码吗？清除后将无法用恢复码重置主密码。",
+                "AppLock", MessageBoxButton.YesNo, MessageBoxImage.Warning,
+                MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+
+        string response = await ServiceClient.ClearRecoveryCodeAsync(SettingsSession.Token);
+        if (response == IpcResponses.Unauthorized)
+        {
+            SettingsSession.Clear();
+            if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+            response = await ServiceClient.ClearRecoveryCodeAsync(SettingsSession.Token);
+        }
+
+        if (response == IpcResponses.Success)
+        {
+            _config.RecoveryCodeConfigured = false;
+            RefreshSystemStatus();
+            MessageBox.Show("恢复码已清除。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else
+        {
+            MessageBox.Show("清除恢复码失败：服务未响应。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async void RecoverPassword_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_config.RecoveryCodeConfigured)
+        {
+            MessageBox.Show("当前未设置恢复码，无法使用恢复流程。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var dialog = new RecoveryPasswordWindow { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+
+        string newHash = PasswordHasher.Hash(dialog.NewPassword);
+        string response = await ServiceClient.RecoverPasswordAsync(
+            dialog.RecoveryCode, newHash);
+
+        if (response == IpcResponses.Success)
+        {
+            _config.PasswordConfigured = true;
+            _config.RecoveryCodeConfigured = false;
+            SettingsSession.Clear();
+            RefreshSystemStatus();
+            MessageBox.Show("主密码已重置，恢复码已失效。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else if (response.StartsWith(IpcResponses.LockedOut, StringComparison.Ordinal))
+        {
+            string[] parts = response.Split('|');
+            string seconds = parts.Length > 1 ? parts[1] : "60";
+            MessageBox.Show($"尝试次数过多，请等待 {seconds} 秒后重试。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else if (response == IpcResponses.Invalid)
+        {
+            MessageBox.Show("恢复码无效或已失效。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            MessageBox.Show("恢复失败：服务未响应。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 

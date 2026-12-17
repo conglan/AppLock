@@ -66,6 +66,8 @@ var config = new AppLockConfig
     PasswordHash = PasswordHasher.Hash("TestPass"),
     PasswordConfigured = true,
     UninstallPasswordHash = PasswordHasher.Hash("UninstallPass"),
+    RecoveryCodeHash = PasswordHasher.Hash("RecoveryCode"),
+    RecoveryCodeConfigured = true,
     TempUnlockMinutes = 15
 };
 ConfigStore.Save(config);
@@ -84,6 +86,9 @@ var loaded = ConfigStore.Load();
 Check("加载后密码哈希已解密", loaded.PasswordHash != null && loaded.PasswordHash.StartsWith("3."));
 Check("加载后密码可验证", PasswordHasher.Verify("TestPass", loaded.PasswordHash));
 Check("加载后卸载密码可验证", PasswordHasher.Verify("UninstallPass", loaded.UninstallPasswordHash));
+Check("加载后恢复码可验证",
+    loaded.RecoveryCodeConfigured &&
+    PasswordHasher.Verify("RecoveryCode", loaded.RecoveryCodeHash));
 Check("加载后其他字段正确", loaded.TempUnlockMinutes == 15);
 
 // CloneForPersist 是手写字段拷贝，新增开关极容易漏掉（曾发生配置保存后新字段丢失）。
@@ -301,6 +306,7 @@ var policyPackage = PolicyPackage.FromConfig(policySource);
 Check("策略包校验通过", policyPackage.TryValidate(out _));
 string policyJson = JsonSerializer.Serialize(policyPackage, ConfigStore.JsonOptions);
 Check("策略包不含密码哈希", !policyJson.Contains("PasswordHash", StringComparison.OrdinalIgnoreCase));
+Check("策略包不含恢复码哈希", !policyJson.Contains("RecoveryCodeHash", StringComparison.OrdinalIgnoreCase));
 var selectedPolicyPackage = PolicyPackage.FromConfig(
     policySource, new[] { policySource.ProtectedApps[0] });
 Check("策略包支持仅导出选中应用",

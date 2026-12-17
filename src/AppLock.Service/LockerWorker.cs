@@ -830,6 +830,20 @@ public sealed class LockerWorker : BackgroundService
                         await HandleSetExitPasswordAsync(writer, args);
                         break;
 
+                    case IpcCommands.SetRecoveryCode:
+                        await HandleSetRecoveryCodeAsync(
+                            writer, args, clientPid, clientSessionId);
+                        break;
+
+                    case IpcCommands.ClearRecoveryCode:
+                        await HandleClearRecoveryCodeAsync(
+                            writer, args, clientPid, clientSessionId);
+                        break;
+
+                    case IpcCommands.RecoverPassword:
+                        await HandleRecoverPasswordAsync(writer, args);
+                        break;
+
                     case IpcCommands.SetIfeo:
                         // IFEO 需写 HKLM，必须由服务（SYSTEM）执行
                         await HandleSetIfeoAsync(writer, args, clientPid, clientSessionId);
@@ -909,6 +923,8 @@ public sealed class LockerWorker : BackgroundService
                 UninstallPasswordConfigured = config.HasUninstallPassword,
                 ExitPasswordHash = null,           // 不返回哈希
                 ExitPasswordConfigured = config.HasExitPassword,
+                RecoveryCodeHash = null,           // 不返回哈希
+                RecoveryCodeConfigured = config.HasRecoveryCode,
                 IfeoEnabled = config.IfeoEnabled,
                 UseSecureDesktop = config.UseSecureDesktop,
                 HideTrayIcon = config.HideTrayIcon
@@ -1172,6 +1188,8 @@ public sealed class LockerWorker : BackgroundService
             UninstallPasswordConfigured = isUninstall ? true : config.UninstallPasswordConfigured,
             ExitPasswordHash = config.ExitPasswordHash,
             ExitPasswordConfigured = config.ExitPasswordConfigured,
+            RecoveryCodeHash = config.RecoveryCodeHash,
+            RecoveryCodeConfigured = config.RecoveryCodeConfigured,
             IfeoEnabled = config.IfeoEnabled,
             UseSecureDesktop = config.UseSecureDesktop,
             HideTrayIcon = config.HideTrayIcon
@@ -1190,6 +1208,121 @@ public sealed class LockerWorker : BackgroundService
         _logger.LogInformation("{Kind}密码已更新。", isUninstall ? "卸载" : "主");
         if (updated.AuditLoggingEnabled)
             AuditLog.Write("PASSWORD_CHANGED", "-", isUninstall ? "卸载密码" : "主密码");
+
+        await writer.WriteLineAsync(IpcResponses.Success);
+    }
+
+    /// <summary>设置主密码恢复码；恢复码哈希由 UI 生成，明文不会传入服务端。</summary>
+    private async Task HandleSetRecoveryCodeAsync(
+        StreamWriter writer, string[] args, uint clientPid, string clientSessionId)
+    {
+        if (args.Length < 2)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        if (!IsSettingsAuthorized(args[0], clientPid, clientSessionId))
+        {
+            await writer.WriteLineAsync(IpcResponses.Unauthorized);
+            return;
+        }
+
+        string recoveryHash = IpcMessage.DecodePassword(args[1]);
+        if (string.IsNullOrWhiteSpace(recoveryHash))
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        var updated = CloneConfig(_config);
+        updated.RecoveryCodeHash = recoveryHash;
+        updated.RecoveryCodeConfigured = true;
+        ConfigStore.Save(updated);
+        _config = updated;
+
+        if (updated.AuditLoggingEnabled)
+            AuditLog.Write("RECOVERY_CODE_SET", "-", "主密码恢复码已更新");
+
+        await writer.WriteLineAsync(IpcResponses.Success);
+    }
+
+    /// <summary>清除主密码恢复码。</summary>
+    private async Task HandleClearRecoveryCodeAsync(
+        StreamWriter writer, string[] args, uint clientPid, string clientSessionId)
+    {
+        if (args.Length < 1 ||
+            !IsSettingsAuthorized(args[0], clientPid, clientSessionId))
+        {
+            await writer.WriteLineAsync(IpcResponses.Unauthorized);
+            return;
+        }
+
+        var updated = CloneConfig(_config);
+        updated.RecoveryCodeHash = null;
+        updated.RecoveryCodeConfigured = false;
+        ConfigStore.Save(updated);
+        _config = updated;
+
+        if (updated.AuditLoggingEnabled)
+            AuditLog.Write("RECOVERY_CODE_CLEARED", "-", "主密码恢复码已清除");
+
+        await writer.WriteLineAsync(IpcResponses.Success);
+    }
+
+    /// <summary>使用一次性恢复码重置主密码。成功后恢复码立即失效。</summary>
+    private async Task HandleRecoverPasswordAsync(StreamWriter writer, string[] args)
+    {
+        if (args.Length < 2)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        var config = _config;
+        var throttle = _throttle;
+
+        if (throttle.IsLockedOut)
+        {
+            await writer.WriteLineAsync(
+                $"{IpcResponses.LockedOut}|{throttle.RemainingLockoutSeconds}");
+            return;
+        }
+
+        if (!config.HasRecoveryCode)
+        {
+            await writer.WriteLineAsync(IpcResponses.Invalid);
+            return;
+        }
+
+        string recoveryCode = IpcMessage.DecodePassword(args[0]);
+        string newHash = IpcMessage.DecodePassword(args[1]);
+
+        if (string.IsNullOrWhiteSpace(newHash) ||
+            !PasswordHasher.Verify(recoveryCode, config.RecoveryCodeHash))
+        {
+            int lockout = throttle.RecordFailure();
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("RECOVERY_CODE_DENIED", "-", "恢复码校验失败");
+
+            await writer.WriteLineAsync(lockout > 0
+                ? $"{IpcResponses.LockedOut}|{lockout}"
+                : IpcResponses.Invalid);
+            return;
+        }
+
+        var updated = CloneConfig(config);
+        updated.PasswordHash = newHash;
+        updated.PasswordConfigured = true;
+        updated.RecoveryCodeHash = null;
+        updated.RecoveryCodeConfigured = false;
+        ConfigStore.Save(updated);
+        _config = updated;
+        _throttle.RecordSuccess();
+        ClearUnlockState();
+
+        if (updated.AuditLoggingEnabled)
+            AuditLog.Write("PASSWORD_RECOVERED", "-", "使用恢复码重置主密码");
 
         await writer.WriteLineAsync(IpcResponses.Success);
     }
@@ -1512,6 +1645,8 @@ public sealed class LockerWorker : BackgroundService
         UninstallPasswordConfigured = source.UninstallPasswordConfigured,
         ExitPasswordHash = source.ExitPasswordHash,
         ExitPasswordConfigured = source.ExitPasswordConfigured,
+        RecoveryCodeHash = source.RecoveryCodeHash,
+        RecoveryCodeConfigured = source.RecoveryCodeConfigured,
         IfeoEnabled = source.IfeoEnabled,
         UseSecureDesktop = source.UseSecureDesktop,
         HideTrayIcon = source.HideTrayIcon
@@ -1693,6 +1828,8 @@ public sealed class LockerWorker : BackgroundService
                 newConfig.PasswordConfigured = current.PasswordConfigured;
                 newConfig.ExitPasswordHash = current.ExitPasswordHash;
                 newConfig.ExitPasswordConfigured = current.ExitPasswordConfigured;
+                newConfig.RecoveryCodeHash = current.RecoveryCodeHash;
+                newConfig.RecoveryCodeConfigured = current.RecoveryCodeConfigured;
                 newConfig.UninstallPasswordHash = current.UninstallPasswordHash;
                 newConfig.UninstallPasswordConfigured = current.UninstallPasswordConfigured;
 

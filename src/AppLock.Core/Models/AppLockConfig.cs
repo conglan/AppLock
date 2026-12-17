@@ -56,6 +56,12 @@ public sealed class AppLockConfig
     /// </summary>
     public string? ExitPasswordHash { get; set; }
 
+    /// <summary>主密码恢复码哈希。可选，成功恢复后立即清除。</summary>
+    public string? RecoveryCodeHash { get; set; }
+
+    /// <summary>是否已设置恢复码。</summary>
+    public bool RecoveryCodeConfigured { get; set; }
+
     /// <summary>
     /// 是否已设置独立退出密码。
     /// UI 通过 GET_CONFIG 拿不到哈希（服务端置 null），因此必须读此标志位。
@@ -108,4 +114,8 @@ public sealed class AppLockConfig
     /// <summary>是否已设置独立退出密码（服务端内部使用）。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasExitPassword => !string.IsNullOrEmpty(ExitPasswordHash);
+
+    /// <summary>是否已设置恢复码（服务端内部使用）。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasRecoveryCode => !string.IsNullOrEmpty(RecoveryCodeHash);
 }

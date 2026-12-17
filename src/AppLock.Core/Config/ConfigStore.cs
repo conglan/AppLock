@@ -163,6 +163,7 @@ public static class ConfigStore
             loaded.PasswordHash = UnprotectSecret(loaded.PasswordHash);
             loaded.UninstallPasswordHash = UnprotectSecret(loaded.UninstallPasswordHash);
             loaded.ExitPasswordHash = UnprotectSecret(loaded.ExitPasswordHash);
+            loaded.RecoveryCodeHash = UnprotectSecret(loaded.RecoveryCodeHash);
 
             config = loaded;
             return ConfigLoadResult.Ok;
@@ -256,6 +257,8 @@ public static class ConfigStore
             UninstallPasswordConfigured = source.UninstallPasswordConfigured,
             ExitPasswordHash = ProtectSecret(source.ExitPasswordHash),
             ExitPasswordConfigured = source.ExitPasswordConfigured,
+            RecoveryCodeHash = ProtectSecret(source.RecoveryCodeHash),
+            RecoveryCodeConfigured = source.RecoveryCodeConfigured,
             IfeoEnabled = source.IfeoEnabled,
             UseSecureDesktop = source.UseSecureDesktop,
             HideTrayIcon = source.HideTrayIcon
