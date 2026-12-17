@@ -490,6 +490,23 @@
                                            Margin="0,10,0,0" TextWrapping="Wrap" />
                             </StackPanel>
                         </Border>
+
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <TextBlock Text="版本更新" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
+                                           Text="检查 GitHub Release 是否有新版本。下载和安装仍由管理员手动完成。" />
+                                <StackPanel Orientation="Horizontal">
+                                    <ui:Button Content="检查更新" Icon="{ui:SymbolIcon ArrowClockwise24}"
+                                               Appearance="Secondary" Click="CheckUpdates_Click"
+                                               Margin="0,0,8,0" />
+                                    <ui:Button Content="打开发布页" Icon="{ui:SymbolIcon FolderOpen24}"
+                                               Appearance="Secondary" Click="OpenReleasePage_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="UpdateStatusText" Style="{StaticResource HintText}"
+                                           Margin="0,8,0,0" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </ScrollViewer>
 

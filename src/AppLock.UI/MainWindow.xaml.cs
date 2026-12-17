@@ -27,6 +27,9 @@ public partial class MainWindow
 {
     private const string AllGroupsFilter = "全部分组";
     private const string UngroupedFilter = "未分组";
+    private const string ReleasePageUrl = "https://github.com/conglan/AppLock/releases";
+    private const string LatestReleaseApi =
+        "https://api.github.com/repos/conglan/AppLock/releases/latest";
 
     private AppLockConfig _config = new();
     private readonly ObservableCollection<ProtectedApp> _apps = new();
@@ -1705,6 +1708,58 @@ public partial class MainWindow
         finally
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateStatusText.Text = "正在检查更新…";
+        try
+        {
+            using var client = new System.Net.Http.HttpClient
+            {
+                Timeout = TimeSpan.FromSeconds(8)
+            };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("AppLock-Update-Check");
+
+            string json = await client.GetStringAsync(LatestReleaseApi);
+            using var document = JsonDocument.Parse(json);
+            string tag = document.RootElement.TryGetProperty("tag_name", out var tagElement)
+                ? tagElement.GetString() ?? string.Empty
+                : string.Empty;
+
+            string currentText = GetAppVersion();
+            string latestText = tag.TrimStart('v', 'V');
+
+            if (Version.TryParse(currentText.Split('-')[0], out var current) &&
+                Version.TryParse(latestText.Split('-')[0], out var latest))
+            {
+                UpdateStatusText.Text = latest > current
+                    ? $"发现新版本：{tag}（当前 {currentText}）。请从发布页下载。"
+                    : $"当前已是最新版本：{currentText}。";
+            }
+            else
+            {
+                UpdateStatusText.Text = $"最新发布：{tag}，当前版本：{currentText}。";
+            }
+        }
+        catch (Exception ex)
+        {
+            UpdateStatusText.Text =
+                $"检查更新失败：{ex.Message}\n可以点击「打开发布页」手动查看版本。";
+        }
+    }
+
+    private void OpenReleasePage_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(ReleasePageUrl) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"无法打开发布页：\n{ex.Message}", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
