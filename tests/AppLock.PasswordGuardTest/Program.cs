@@ -60,7 +60,9 @@ uiConfig.ProtectedApps.Add(new ProtectedApp
 {
     DisplayName = "测试应用",
     FileName = "test.exe",
-    ExecutablePath = @"C:\test.exe"
+    ExecutablePath = @"C:\test.exe",
+    Group = "测试组",
+    DailyUsageLimitMinutes = 15
 });
 
 string pushJson = JsonSerializer.Serialize(uiConfig, new JsonSerializerOptions(ConfigStore.JsonOptions) { WriteIndented = false });
@@ -86,6 +88,8 @@ Console.WriteLine($"   PasswordHash 非空: {!string.IsNullOrEmpty(afterSave.Pas
 Console.WriteLine($"   旧密码仍可验证: {passwordIntact}");
 Console.WriteLine($"   PasswordConfigured: {afterSave.PasswordConfigured}");
 Console.WriteLine($"   应用数量: {afterSave.ProtectedApps.Count}");
+    Console.WriteLine($"   分组字段: {afterSave.ProtectedApps.FirstOrDefault()?.Group ?? "(null)"}");
+    Console.WriteLine($"   每日上限: {afterSave.ProtectedApps.FirstOrDefault()?.DailyUsageLimitMinutes}");
 
 // 6. 验证卸载密码标志位
 Console.WriteLine();
@@ -101,10 +105,14 @@ Console.WriteLine($"   GET_CONFIG 返回 UninstallPasswordConfigured={uiConfig2.
 Console.WriteLine($"   GET_CONFIG 返回 UninstallPasswordHash={(uiConfig2.UninstallPasswordHash == null ? "null（正确）" : "非空（有问题）")}");
 
 bool uninstallFlagOk = uiConfig2.UninstallPasswordConfigured && uiConfig2.UninstallPasswordHash == null;
+var pushedApp = uiConfig2.ProtectedApps.FirstOrDefault(a => a.FileName == "test.exe");
+bool groupingFieldsOk = pushedApp?.Group == "测试组" &&
+                        pushedApp.DailyUsageLimitMinutes == 15;
+Console.WriteLine($"   GET_CONFIG 保留分组/每日上限: {groupingFieldsOk}");
 
 Console.WriteLine();
 if (passwordIntact && afterSave.ProtectedApps.Count == originalAppCount + 1 &&
-    afterSave.PasswordConfigured && uninstallFlagOk)
+    afterSave.PasswordConfigured && uninstallFlagOk && groupingFieldsOk)
 {
     Console.WriteLine("=== [PASS] 主密码未被抹除，标志位正确，配置正常保存 ===");
     return 0;

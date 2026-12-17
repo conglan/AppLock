@@ -987,6 +987,8 @@ public sealed class LockerWorker : BackgroundService
                     Sha256 = a.Sha256,
                     Publisher = a.Publisher,
                     OriginalFileName = a.OriginalFileName,
+                    Group = a.Group,
+                    DailyUsageLimitMinutes = a.DailyUsageLimitMinutes,
                     Enabled = a.Enabled,
                     ScheduleMode = a.ScheduleMode,
                     AllowedWindows = a.AllowedWindows.Select(w => w.Clone()).ToList(),
