@@ -18,7 +18,8 @@ function Ok($m)   { Write-Host "  [OK] $m" -ForegroundColor Green }
 function Bad($m)  { Write-Host "  [FAIL] $m" -ForegroundColor Red; $script:failed++ }
 
 $failed = 0
-$dataDir = Join-Path $env:ProgramData "AppLock"
+$dataDir = Join-Path $env:TEMP "AppLock.InterceptTest.$PID"
+$env:APPLOCK_DATA_DIR = $dataDir
 
 # ───────── 1. 编译 ─────────
 Step "1. 编译"
@@ -29,8 +30,6 @@ if ($LASTEXITCODE -eq 0) { Ok "编译通过" } else { Bad "编译失败"; exit 1
 Step "2. 写入测试配置（保护 notepad.exe）"
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 
-# 用自测程序生成密码哈希
-$hashOutput = dotnet run --project tests/AppLock.SelfTest --no-build 2>&1 | Out-String
 # 直接调用一个小工具生成哈希
 $hashGen = @"
 using AppLock.Core.Security;
@@ -151,6 +150,7 @@ Step "6. 清理"
 if (-not $svcProc.HasExited) { $svcProc | Stop-Process -Force }
 Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
 Remove-Item -Recurse -Force $tmpProj -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
 Ok "已清理"
 
 Write-Host ""

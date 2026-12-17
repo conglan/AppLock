@@ -28,7 +28,7 @@ AppLock/
 │  ├─ AppLock.UI/          # WPF：设置界面、密码提示框
 │  └─ AppLock.Launcher/    # IFEO 预启动入口（可选）
 ├─ tests/
-│  ├─ AppLock.SelfTest/        # 核心逻辑自测（41 项断言）
+│  ├─ AppLock.SelfTest/        # 核心逻辑自测（全部断言）
 │  ├─ AppLock.IpcTest/         # IPC 配置读写验证
 │  ├─ AppLock.DesktopProbe/    # 安全桌面 API 探测
 │  └─ AppLock.SecureDesktopTest/ # 安全桌面完整流程
@@ -72,20 +72,23 @@ sc.exe start SecHostSvc
 |---|---|
 | **拦截** | 进程轮询、SHA-256 哈希匹配、元数据匹配、父进程白名单、进程树终止 |
 | **密码** | Argon2id（64MB/3轮/4并行）、随机盐、固定时间比较、失败锁定指数退避 |
-| **IPC** | 客户端 exe 路径校验、管道 ACL、密码 Base64 传输 |
-| **配置** | HMAC-SHA256 签名、DPAPI 内容加密、目录 ACL、篡改检测 |
+| **IPC** | 客户端 exe 路径校验、设置授权令牌、管道 ACL、密码 Base64 传输 |
+| **配置** | 单文件签名信封、HMAC-SHA256、DPAPI 内容加密、目录 ACL、篡改检测 |
+| **策略包** | 应用/时段/设置 JSON 导入导出，不包含密码与解密状态 |
 | **会话** | Win+L 自动清空缓存、临时解锁（全局/单应用） |
 | **UI** | 五页设置界面、居中密码框（跟随鼠标所在屏）、真实应用图标、托盘常驻、首次强制设密 |
 | **系统集成** | 服务安装/卸载、开机自启、IFEO 自动注册、卸载密码 |
 | **增强** | 多显示器适配、自定义托盘图标、安全桌面隔离（默认关闭，需手动开启） |
 | **交付** | Inno Setup 安装包脚本、一键发布脚本 |
-| **测试** | 41 项自测断言，全部通过 |
+| **测试** | 核心自测、UI 冒烟、安全桌面验证已通过 |
 
 ### 验证结果
 
 ```
 编译：5 个项目，0 错误 0 警告
-自测：41 项断言全部通过
+自测：全部断言通过
+UI 冒烟：全部通过
+安全桌面：真实切换与恢复通过
 端到端：notepad.exe 实测被拦截并终止，审计日志记录 BLOCKED
 安全桌面：实测可用（CreateDesktop + 原生 STA 线程 + 真实密码框）
 运行：UI 实测可启动，配置加密与签名已验证
@@ -143,8 +146,11 @@ iscc installer\AppLock.iss
 ## 测试
 
 ```powershell
-# 核心逻辑自测（41 项断言）
+# 核心逻辑自测（全部断言）
 dotnet run --project tests/AppLock.SelfTest
+
+# UI 冒烟测试（CI 模式，不依赖前台窗口权限）
+dotnet run --project tests/AppLock.UiSmokeTest -- --ci
 
 # 端到端拦截测试（需管理员权限）
 .\scripts\intercept-test.ps1

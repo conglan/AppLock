@@ -11,7 +11,7 @@ Console.WriteLine();
 
 // 1. 直接读文件（模拟普通权限 UI 的行为）
 string configPath = Path.Combine(
-    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "AppLock", "config.json");
+    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "AppLock", "config.state");
 
 Console.WriteLine("--- 1. 直接读文件 ---");
 Console.WriteLine($"File.Exists: {File.Exists(configPath)}");

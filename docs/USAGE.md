@@ -218,7 +218,20 @@ IPC 连通：UI 连接被接受（无 IPC_REJECTED）
 | **审计日志** | 查看 BLOCKED / UNLOCK / INVALID_PASSWORD 等事件 |
 | **关于** | 版本与说明 |
 
-### 4.5 托盘图标
+已设置主密码后，修改受保护应用、保护总开关、IFEO、卸载密码或执行卸载时，会先要求验证应用锁密码。验证成功后的设置授权默认保持 10 分钟；Windows 会话锁定、服务重启或密码变更后需要重新验证。
+
+### 4.5 策略导入导出
+
+「安全设置 → 策略导入导出」可以把受保护应用、全局时段、受信任父进程和安全设置保存为 JSON 策略包。
+
+策略包不包含主密码、退出密码、卸载密码、密码哈希和临时解锁状态。导入时必须验证本机主密码，并在确认窗口中选择：
+
+- **合并导入**：保留本机中策略包没有的应用、时段和父进程。
+- **替换导入**：先清空本机应用、全局时段和父进程列表，再使用策略包内容。
+
+导入会覆盖临时解锁时长、失败锁定、扫描间隔、审计开关、IFEO、安全桌面和托盘隐藏等全局设置。导入前会显示内容摘要，取消确认不会修改配置。
+
+### 4.6 托盘图标
 
 关闭主窗口后程序仍在托盘运行（密码框需要它）。
 
@@ -490,8 +503,9 @@ dotnet run --project tests/AppLock.SecureDesktopTest -- --switch
 | 内容 | 路径 |
 |---|---|
 | 程序文件 | `C:\Program Files\AppLock\` |
-| 配置（含密码哈希） | `C:\ProgramData\AppLock\config.json` |
-| 配置签名 | `C:\ProgramData\AppLock\config.sig` |
+| 权威配置签名信封 | `C:\ProgramData\AppLock\config.state` |
+| 兼容配置镜像（含密码哈希） | `C:\ProgramData\AppLock\config.json` |
+| 兼容签名镜像 | `C:\ProgramData\AppLock\config.sig` |
 | 签名密钥（DPAPI 保护） | `C:\ProgramData\AppLock\config.key` |
 | 审计日志 | `C:\ProgramData\AppLock\audit.log` |
 | 开机自启注册表 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |

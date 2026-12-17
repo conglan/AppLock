@@ -79,6 +79,10 @@ jobs:
         shell: pwsh
         run: dotnet run --project tests/AppLock.SelfTest -c Release
 
+      - name: UI 冒烟测试（CI 模式）
+        shell: pwsh
+        run: dotnet run --project tests/AppLock.UiSmokeTest -c Release -- --ci
+
       - name: 构建安装包（Inno Setup）
         shell: pwsh
         # runner 预装的 Inno Setup 6 为英文版，缺中文语言包，
