@@ -39,7 +39,7 @@ Get-Process AppLock.UI, AppLock.Service, AppLock.Launcher -ErrorAction SilentlyC
     Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 800
 
-$backupDir = "$TargetDir.backup.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+$backupDir = "${TargetDir}.backup.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 Write-Host "备份当前安装到 $backupDir ..."
 Copy-Item -LiteralPath $TargetDir -Destination $backupDir -Recurse -Force
 
