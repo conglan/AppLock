@@ -32,6 +32,10 @@ public sealed class ProtectedApp
     /// <summary>是否启用保护。</summary>
     public bool Enabled { get; set; } = true;
 
+    /// <summary>列表状态显示文本。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string StatusText => Enabled ? "启用" : "停用";
+
     /// <summary>
     /// 「放行时段」策略：默认继承全局；可单独关闭（如任务管理器始终保持要密码）。
     /// </summary>

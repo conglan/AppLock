@@ -516,10 +516,12 @@ public partial class MainWindow
     private void RefreshApps()
     {
         string selectedGroup = GroupFilterCombo.SelectedItem as string ?? AllGroupsFilter;
+        string search = AppSearchBox.Text?.Trim() ?? string.Empty;
         _apps.Clear();
         foreach (var app in _config.ProtectedApps)
         {
-            if (MatchesGroupFilter(app, selectedGroup))
+            if (MatchesGroupFilter(app, selectedGroup) &&
+                MatchesAppSearch(app, search))
             {
                 // 运行时填充图标（不持久化）
                 app.IconSource = LoadIcon(app.ExecutablePath);
@@ -543,6 +545,19 @@ public partial class MainWindow
             ? group.Length == 0
             : group.Equals(filter, StringComparison.OrdinalIgnoreCase);
     }
+
+    private static bool MatchesAppSearch(ProtectedApp app, string search)
+    {
+        if (string.IsNullOrWhiteSpace(search)) return true;
+
+        return (app.DisplayName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false) ||
+               (app.FileName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false) ||
+               (app.Publisher?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false) ||
+               (app.Group?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false) ||
+               (app.ExecutablePath?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
+    }
+
+    private void AppSearch_Changed(object sender, TextChangedEventArgs e) => RefreshApps();
 
     private void RefreshGroupFilter()
     {
@@ -610,6 +625,38 @@ public partial class MainWindow
             app.Group = dialog.GroupName;
 
         RefreshGroupFilter();
+        RefreshApps();
+        await PushConfigAsync();
+    }
+
+    private async void EnableSelected_Click(object sender, RoutedEventArgs e)
+        => await SetSelectedEnabledAsync(true);
+
+    private async void DisableSelected_Click(object sender, RoutedEventArgs e)
+        => await SetSelectedEnabledAsync(false);
+
+    private async Task SetSelectedEnabledAsync(bool enabled)
+    {
+        var selected = AppsListView.SelectedItems.Cast<ProtectedApp>().ToList();
+        if (selected.Count == 0)
+        {
+            MessageBox.Show("请先在列表中选择一个或多个应用。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
+        bool changed = false;
+        foreach (var app in selected)
+        {
+            if (app.Enabled == enabled) continue;
+            app.Enabled = enabled;
+            changed = true;
+        }
+
+        if (!changed) return;
+
         RefreshApps();
         await PushConfigAsync();
     }
@@ -702,18 +749,28 @@ public partial class MainWindow
 
     private async void RemoveApp_Click(object sender, RoutedEventArgs e)
     {
-        if (AppsListView.SelectedItem is not ProtectedApp selected)
+        var selected = AppsListView.SelectedItems.Cast<ProtectedApp>().ToList();
+        if (selected.Count == 0)
         {
-            MessageBox.Show("请先在列表中选择要移除的应用。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show("请先在列表中选择一个或多个应用。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
-        var result = MessageBox.Show($"确定要移除「{selected.DisplayName}」的保护吗？", "AppLock",
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
+        string prompt = selected.Count == 1
+            ? $"确定要移除「{selected[0].DisplayName}」的保护吗？"
+            : $"确定要移除选中的 {selected.Count} 个应用吗？";
+        var result = MessageBox.Show(prompt, "AppLock",
             MessageBoxButton.YesNo, MessageBoxImage.Question);
 
         if (result != MessageBoxResult.Yes) return;
 
-        _config.ProtectedApps.Remove(selected);
+        foreach (var app in selected)
+            _config.ProtectedApps.Remove(app);
+
+        RefreshGroupFilter();
         RefreshApps();
         await PushConfigAsync();
     }
