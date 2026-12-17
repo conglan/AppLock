@@ -31,6 +31,7 @@ public sealed class SecureDesktopHost : IDisposable
     // 看门狗：超时后强制切回桌面
     private Timer? _watchdog;
     private IntPtr _originalDesktopForWatchdog;
+    private int _desktopRestoreStarted;
 
     // 保持委托引用，防止 GC 回收导致原生回调崩溃
     private NativeMethods.ThreadProc? _threadProc;
@@ -205,15 +206,23 @@ public sealed class SecureDesktopHost : IDisposable
         }
     }
 
-    /// <summary>切回原桌面。优先使用保存的句柄，失败时回退到 Default 桌面。</summary>
-    private static void SwitchBackTo(IntPtr originalDesktop)
+    /// <summary>
+    /// 切回原桌面。主流程和看门狗可能同时收尾，但句柄只能关闭一次；
+    /// 原桌面切换失败时必须继续尝试 Default，不能直接返回。
+    /// </summary>
+    private void SwitchBackTo(IntPtr originalDesktop)
     {
+        if (Interlocked.Exchange(ref _desktopRestoreStarted, 1) != 0)
+            return;
+
+        bool switched = false;
         if (originalDesktop != IntPtr.Zero)
         {
-            NativeMethods.Switch(originalDesktop);
+            switched = NativeMethods.Switch(originalDesktop);
             NativeMethods.Close(originalDesktop);
-            return;
         }
+
+        if (switched) return;
 
         // 兜底：直接打开 Default 桌面切回
         IntPtr defaultDesk = NativeMethods.OpenDesktopByName("Default");

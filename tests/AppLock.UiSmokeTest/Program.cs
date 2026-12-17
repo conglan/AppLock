@@ -39,8 +39,10 @@ internal static class Program
     private static readonly List<string> Failures = new();
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
+        bool nonInteractive = args.Contains("--ci", StringComparer.OrdinalIgnoreCase);
+
         // XamlReader 只能解析已加载程序集里的类型
         Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "Wpf.Ui.dll"));
 
@@ -58,7 +60,7 @@ internal static class Program
         {
             try
             {
-                Run();
+                Run(nonInteractive);
             }
             catch (Exception ex)
             {
@@ -100,7 +102,7 @@ internal static class Program
         timer.Stop();
     }
 
-    private static void Run()
+    private static void Run(bool nonInteractive)
     {
         var initial = new List<TimeWindow>
         {
@@ -152,9 +154,9 @@ internal static class Program
 
         editor.Close();
 
-        CheckFocusHelper();
+        if (!nonInteractive) CheckFocusHelper();
         CheckVersionText();
-        CheckPromptTyping();
+        if (!nonInteractive) CheckPromptTyping();
         CheckPromptForceClose();
     }
 
@@ -169,13 +171,16 @@ internal static class Program
     private static void CheckPromptForceClose()
     {
         var prompt = new PasswordPromptWindow("notepad", @"C:\Windows\System32\notepad.exe");
-        prompt.Show();
-        Pump(300);
+        var timer = new DispatcherTimer(
+            TimeSpan.FromMilliseconds(300), DispatcherPriority.Background,
+            (_, _) => prompt.ForceClose(), Dispatcher.CurrentDispatcher);
 
-        prompt.ForceClose();
-        Pump(500);
+        timer.Start();
+        bool? result = prompt.ShowDialog();
+        timer.Stop();
 
-        Check("超时强制关闭：弹窗能被关掉（不被 Closing 拦住）", !prompt.IsVisible);
+        Check("超时强制关闭：模态弹窗返回取消且不被 Closing 拦住",
+            result == false && !prompt.IsVisible);
     }
 
     /// <summary>
@@ -201,13 +206,27 @@ internal static class Program
         }
         Pump(800);
 
+        // 与 Launcher 一样先放开前台窗口权限，避免测试进程被 Windows 前台锁拦截。
+        AllowSetForegroundWindow(0xFFFFFFFF);
+
         var prompt = new PasswordPromptWindow("notepad", @"C:\Windows\System32\notepad.exe");
         prompt.Show();
 
-        // 给 WindowFocus 的重试留时间（前台锁 + 激活约 120~600ms）
-        Pump(900);
+        // WindowFocus 最多重试约 6 秒：Windows 前台锁、桌面切换和现有托盘进程
+        // 都可能让第一次 Activate 延迟成功，不能用一个固定短等待制造偶发失败。
+        for (int i = 0; i < 60 && !AppLock.UI.Native.WindowFocus.IsForeground(prompt); i++)
+            Pump(120);
 
         bool foreground = AppLock.UI.Native.WindowFocus.IsForeground(prompt);
+        if (!foreground && IsNonInteractiveForeground())
+        {
+            Console.WriteLine("[跳过] 当前 Windows 会话已锁屏或无交互桌面，无法验证前台输入");
+            prompt.ForceClose();
+            Pump(100);
+            if (distractor is { HasExited: false }) distractor.Kill();
+            return;
+        }
+
         Check("密码弹窗能拿到系统前台窗口", foreground);
 
         // 前台不是我们就别模拟输入了：字会落到别的程序里（比如记事本）
@@ -225,8 +244,8 @@ internal static class Program
             Check("弹窗后不点鼠标，键盘输入直接进密码框", box?.Password == "x7q");
         }
 
-        // 不能走 Esc：Cancel_Click 会设 DialogResult，非模态窗口会抛异常
-        prompt.Hide();
+        // 非模态窗口不能直接设置 DialogResult，统一走 ForceClose 清理。
+        prompt.ForceClose();
         Pump(100);
 
         if (distractor is { HasExited: false }) distractor.Kill();
@@ -275,6 +294,35 @@ internal static class Program
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    private static bool IsNonInteractiveForeground()
+    {
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return true;
+
+        GetWindowThreadProcessId(foreground, out uint pid);
+        if (pid == 0) return true;
+
+        try
+        {
+            using var process = Process.GetProcessById((int)pid);
+            return process.ProcessName.Equals("LockApp", StringComparison.OrdinalIgnoreCase)
+                || process.ProcessName.Equals("LogonUI", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>逐字符模拟键盘（Unicode 方式），与真人敲键走同一条投递路径。返回成功发送的事件数。</summary>
     private static uint SendUnicode(string text)

@@ -52,8 +52,7 @@ internal static class Program
             timer.Tick += (_, _) =>
             {
                 timer.Stop();
-                window.DialogResult = false;
-                window.Close();
+                window.ForceClose();
             };
             window.Loaded += (_, _) => timer.Start();
 
