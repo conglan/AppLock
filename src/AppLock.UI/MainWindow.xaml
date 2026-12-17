@@ -455,6 +455,9 @@
                                            Text="检查系统版本、会话、权限、服务、配置连接和安全桌面 API，不影响当前配置。" />
                                 <ui:Button Content="运行检查" Icon="{ui:SymbolIcon CheckmarkCircle24}"
                                            Appearance="Secondary" Click="RunCompatibilityCheck_Click" />
+                                <ui:Button Content="生成诊断包" Icon="{ui:SymbolIcon Save24}"
+                                           Appearance="Secondary" Margin="0,8,0,0"
+                                           Click="ExportDiagnostics_Click" />
                                 <TextBlock x:Name="CompatibilityReportText" Style="{StaticResource HintText}"
                                            Margin="0,10,0,0" TextWrapping="Wrap" />
                             </StackPanel>

@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -1511,6 +1512,12 @@ public partial class MainWindow
 
     private async void RunCompatibilityCheck_Click(object sender, RoutedEventArgs e)
     {
+        var lines = await BuildCompatibilityReportAsync();
+        CompatibilityReportText.Text = string.Join(Environment.NewLine, lines);
+    }
+
+    private async Task<List<string>> BuildCompatibilityReportAsync()
+    {
         var lines = new List<string>();
 
         Version osVersion = Environment.OSVersion.Version;
@@ -1565,7 +1572,107 @@ public partial class MainWindow
             ? "结论：当前环境满足运行条件。"
             : "结论：存在未满足项，请根据上方项目处理后再部署。");
 
-        CompatibilityReportText.Text = string.Join(Environment.NewLine, lines);
+        return lines;
+    }
+
+    private async void ExportDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "保存 AppLock 诊断包",
+            Filter = "AppLock 诊断包 (*.zip)|*.zip",
+            DefaultExt = ".zip",
+            AddExtension = true,
+            FileName = $"AppLock-Diagnostics-{DateTime.Now:yyyyMMdd-HHmm}.zip"
+        };
+
+        if (dialog.ShowDialog() != true) return;
+
+        string tempDir = Path.Combine(
+            Path.GetTempPath(), "AppLock.Diagnostics." + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+
+            var report = await BuildCompatibilityReportAsync();
+            await File.WriteAllLinesAsync(
+                Path.Combine(tempDir, "compatibility.txt"),
+                report,
+                new UTF8Encoding(false));
+
+            var configSummary = new
+            {
+                _config.Version,
+                _config.ProtectionEnabled,
+                _config.AuditLoggingEnabled,
+                _config.IfeoEnabled,
+                _config.UseSecureDesktop,
+                _config.HideTrayIcon,
+                ProtectedApps = (_config.ProtectedApps ?? new List<ProtectedApp>())
+                    .Select(a => new
+                    {
+                        a.DisplayName,
+                        a.FileName,
+                        a.ExecutablePath,
+                        a.Group,
+                        a.Enabled,
+                        a.ScheduleMode
+                    })
+                    .ToList(),
+                TrustedParents = _config.TrustedParents ?? new List<string>()
+            };
+
+            await File.WriteAllTextAsync(
+                Path.Combine(tempDir, "config-summary.json"),
+                JsonSerializer.Serialize(configSummary, new JsonSerializerOptions(ConfigStore.JsonOptions)
+                {
+                    WriteIndented = true
+                }),
+                new UTF8Encoding(false));
+
+            string auditJson = await ServiceClient.GetLogsAsync(5000) ?? "[]";
+            await File.WriteAllTextAsync(
+                Path.Combine(tempDir, "audit.json"),
+                auditJson,
+                new UTF8Encoding(false));
+
+            string manifest = JsonSerializer.Serialize(new
+            {
+                GeneratedAt = DateTimeOffset.Now,
+                AppVersion = GetAppVersion(),
+                Machine = Environment.MachineName,
+                User = Environment.UserName,
+                SessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId,
+                IncludesSecrets = false
+            }, new JsonSerializerOptions(ConfigStore.JsonOptions)
+            {
+                WriteIndented = true
+            });
+            await File.WriteAllTextAsync(
+                Path.Combine(tempDir, "manifest.json"),
+                manifest,
+                new UTF8Encoding(false));
+
+            if (File.Exists(dialog.FileName))
+                File.Delete(dialog.FileName);
+
+            ZipFile.CreateFromDirectory(
+                tempDir, dialog.FileName, CompressionLevel.Optimal, includeBaseDirectory: false);
+
+            MessageBox.Show(
+                "诊断包已生成。\n\n包含：环境检查、非敏感配置摘要和最近审计日志；不包含密码哈希。",
+                "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"生成诊断包失败：\n{ex.Message}", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
     }
 
     private void InstallService_Click(object sender, RoutedEventArgs e)
