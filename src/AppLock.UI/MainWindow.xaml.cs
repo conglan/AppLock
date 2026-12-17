@@ -1162,6 +1162,15 @@ public partial class MainWindow
                 ? PolicyImportMode.Merge
                 : PolicyImportMode.Replace;
 
+            string impact = BuildPolicyImportPreview(_config, package, mode);
+            var impactConfirm = MessageBox.Show(
+                impact + "\n\n确定应用这份策略吗？",
+                "策略变更预览",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (impactConfirm != MessageBoxResult.Yes) return;
+
             var previous = _config;
             var candidate = CloneConfig(_config);
             package.ApplyTo(candidate, mode);
@@ -1192,6 +1201,80 @@ public partial class MainWindow
             MessageBox.Show($"导入策略失败：\n{ex.Message}", "AppLock",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+    }
+
+    private static string BuildPolicyImportPreview(
+        AppLockConfig current, PolicyPackage package, PolicyImportMode mode)
+    {
+        var currentApps = (current.ProtectedApps ?? new List<ProtectedApp>())
+            .Where(a => a != null)
+            .ToList();
+        var incomingApps = (package.ProtectedApps ?? new List<ProtectedApp>())
+            .Where(a => a != null)
+            .ToList();
+
+        var currentByFile = currentApps
+            .GroupBy(a => a.FileName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var incomingByFile = incomingApps
+            .GroupBy(a => a.FileName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var added = incomingApps
+            .Where(a => !currentByFile.ContainsKey(a.FileName ?? string.Empty))
+            .Select(a => a.DisplayName)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var replaced = incomingApps
+            .Where(a => currentByFile.TryGetValue(a.FileName ?? string.Empty, out var old) &&
+                        !AppsEquivalent(old, a))
+            .Select(a => a.DisplayName)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var removed = mode == PolicyImportMode.Replace
+            ? currentApps
+                .Where(a => !incomingByFile.ContainsKey(a.FileName ?? string.Empty))
+                .Select(a => a.DisplayName)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList()
+            : new List<string>();
+
+        static string FormatList(List<string> values, int limit = 12)
+        {
+            if (values.Count == 0) return "无";
+            string text = string.Join("、", values.Take(limit));
+            if (values.Count > limit) text += $"…（共 {values.Count} 项）";
+            return text;
+        }
+
+        return
+            $"新增应用：{added.Count}\n{FormatList(added)}\n\n" +
+            $"覆盖应用：{replaced.Count}\n{FormatList(replaced)}\n\n" +
+            $"替换删除：{removed.Count}\n{FormatList(removed)}";
+    }
+
+    private static bool AppsEquivalent(ProtectedApp left, ProtectedApp right)
+    {
+        static string WindowKey(TimeWindow window)
+            => string.Join(',', (window.Days ?? new List<DayOfWeek>())
+                    .Distinct()
+                    .OrderBy(d => d)) +
+               $"|{window.Start}|{window.End}";
+
+        string leftWindows = string.Join(
+            ";", (left.AllowedWindows ?? new List<TimeWindow>()).Select(WindowKey));
+        string rightWindows = string.Join(
+            ";", (right.AllowedWindows ?? new List<TimeWindow>()).Select(WindowKey));
+
+        return string.Equals(left.FileName, right.FileName, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(left.DisplayName, right.DisplayName, StringComparison.Ordinal) &&
+               string.Equals(left.ExecutablePath, right.ExecutablePath, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(left.Sha256, right.Sha256, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(left.OriginalFileName, right.OriginalFileName, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(left.Group, right.Group, StringComparison.Ordinal) &&
+               left.Enabled == right.Enabled &&
+               left.ScheduleMode == right.ScheduleMode &&
+               leftWindows == rightWindows;
     }
 
     private static AppLockConfig CloneConfig(AppLockConfig source)
