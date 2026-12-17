@@ -29,12 +29,20 @@ public sealed class ProtectedApp
     /// <summary>用户自定义分组名称；空字符串表示未分组。</summary>
     public string Group { get; set; } = string.Empty;
 
+    /// <summary>每日使用时长上限（分钟）；0 表示不限制。</summary>
+    public int DailyUsageLimitMinutes { get; set; }
+
     /// <summary>是否启用保护。</summary>
     public bool Enabled { get; set; } = true;
 
     /// <summary>列表状态显示文本。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string StatusText => Enabled ? "启用" : "停用";
+
+    /// <summary>列表中的每日上限显示文本。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string UsageLimitText =>
+        DailyUsageLimitMinutes > 0 ? $"{DailyUsageLimitMinutes} 分钟" : "不限";
 
     /// <summary>
     /// 「放行时段」策略：默认继承全局；可单独关闭（如任务管理器始终保持要密码）。
@@ -61,6 +69,7 @@ public sealed class ProtectedApp
         Publisher = Publisher,
         OriginalFileName = OriginalFileName,
         Group = Group,
+        DailyUsageLimitMinutes = DailyUsageLimitMinutes,
         Enabled = Enabled,
         ScheduleMode = ScheduleMode,
         AllowedWindows = AllowedWindows?.Select(w => w.Clone()).ToList() ?? new List<TimeWindow>(),

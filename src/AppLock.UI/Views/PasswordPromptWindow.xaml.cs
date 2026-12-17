@@ -299,6 +299,10 @@ public partial class PasswordPromptWindow
                 string seconds = parts.Length > 1 ? parts[1] : "60";
                 ShowError($"尝试次数过多，请等待 {seconds} 秒后重试。");
             }
+            else if (response == IpcResponses.LimitReached)
+            {
+                ShowError("该应用今日使用时长已用完，请明天再试。");
+            }
             else if (response == IpcResponses.Invalid)
             {
                 ShowError("密码不正确，请重试。");

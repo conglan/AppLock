@@ -947,6 +947,34 @@ public partial class MainWindow
         await PushConfigAsync();
     }
 
+    private async void SetDailyUsageLimit_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = AppsListView.SelectedItems.Cast<ProtectedApp>().ToList();
+        if (selected.Count == 0)
+        {
+            MessageBox.Show("请先在列表中选择一个或多个应用。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
+        var limits = selected
+            .Select(a => a.DailyUsageLimitMinutes)
+            .Distinct()
+            .ToList();
+        int initial = limits.Count == 1 ? limits[0] : 0;
+
+        var dialog = new UsageLimitWindow(initial) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+
+        foreach (var app in selected)
+            app.DailyUsageLimitMinutes = dialog.LimitMinutes;
+
+        RefreshApps();
+        await PushConfigAsync();
+    }
+
     // ───────────────────────── 受信任父进程 ─────────────────────────
 
     private void RefreshTrustedParents()

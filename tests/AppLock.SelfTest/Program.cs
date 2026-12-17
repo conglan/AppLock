@@ -292,6 +292,7 @@ var policySource = new AppLockConfig
             FileName = "policy.exe",
             ExecutablePath = @"C:\Policy\policy.exe",
             Group = "开发组",
+            DailyUsageLimitMinutes = 45,
             Sha256 = new string('A', 64)
         }
     },
@@ -329,6 +330,8 @@ Check("策略合并保留密码字段", policyTarget.PasswordHash == "existing-s
 Check("策略强制覆盖数值设置", policyTarget.TempUnlockMinutes == 25);
 Check("策略包保留应用分组",
     policyTarget.ProtectedApps.Single(a => a.FileName == "policy.exe").Group == "开发组");
+Check("策略包保留每日使用上限",
+    policyTarget.ProtectedApps.Single(a => a.FileName == "policy.exe").DailyUsageLimitMinutes == 45);
 
 var replaceTarget = new AppLockConfig
 {
@@ -356,6 +359,18 @@ Check("非法应用文件名会被拒绝", !invalidAppPolicy.TryValidate(out _))
 var invalidGroupPolicy = PolicyPackage.FromConfig(policySource);
 invalidGroupPolicy.ProtectedApps[0].Group = new string('x', 101);
 Check("过长应用分组会被拒绝", !invalidGroupPolicy.TryValidate(out _));
+
+Console.WriteLine("\n=== 12. 每日使用时长计数 ===");
+var usageTracker = new DailyUsageTracker();
+DateTimeOffset usageStart = new(2026, 12, 17, 9, 0, 0, TimeSpan.FromHours(8));
+Check("未达到上限继续放行",
+    !usageTracker.UpdateAndCheck("app", active: true, usageStart, 60));
+Check("累计 30 分钟未超限",
+    !usageTracker.UpdateAndCheck("app", active: true, usageStart.AddMinutes(30), 60));
+Check("累计 60 分钟触发上限",
+    usageTracker.UpdateAndCheck("app", active: true, usageStart.AddMinutes(60), 60));
+Check("次日自动重置",
+    !usageTracker.UpdateAndCheck("app", active: true, usageStart.AddDays(1), 60));
 
 Console.WriteLine();
 Console.WriteLine($"=== 结果：{passed} 通过，{failed} 失败 ===");

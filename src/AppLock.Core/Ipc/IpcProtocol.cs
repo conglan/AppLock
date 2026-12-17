@@ -115,6 +115,7 @@ public static class IpcResponses
     public const string Invalid = "INVALID";
     public const string LockedOut = "LOCKED_OUT";
     public const string Unauthorized = "UNAUTHORIZED";
+    public const string LimitReached = "LIMIT_REACHED";
     public const string Error = "ERROR";
 
     /// <summary>已触发弹窗，调用方应退出等待（用于 IFEO 避免递归）。</summary>

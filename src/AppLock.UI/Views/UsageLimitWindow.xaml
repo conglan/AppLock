@@ -1,0 +1,37 @@
+<ui:FluentWindow x:Class="AppLock.UI.Views.UsageLimitWindow"
+                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                 Title="每日使用时长"
+                 Icon="/AppLock.UI;component/app.ico"
+                 Width="420" Height="270"
+                 ResizeMode="NoResize"
+                 WindowStartupLocation="CenterOwner"
+                 ExtendsContentIntoTitleBar="True"
+                 WindowBackdropType="Mica">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <ui:TitleBar Grid.Row="0" Title="每日使用时长"
+                     ShowMaximize="False" ShowMinimize="False" ShowClose="False" />
+
+        <StackPanel Grid.Row="1" Margin="28,8,28,24">
+            <TextBlock Text="每日上限（分钟）" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ui:NumberBox x:Name="LimitInput" Minimum="0" Maximum="1440"
+                          Value="0" SpinButtonPlacementMode="Compact" />
+            <TextBlock Style="{StaticResource HintText}" Margin="0,8,0,16"
+                       Text="0 表示不限制。达到上限后该应用当天不再放行，第二天自动重置。" />
+
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <ui:Button Content="取消" Appearance="Secondary" Margin="0,0,8,0"
+                           Click="Cancel_Click" />
+                <ui:Button Content="确定" Appearance="Primary"
+                           Click="Confirm_Click" />
+            </StackPanel>
+        </StackPanel>
+    </Grid>
+</ui:FluentWindow>

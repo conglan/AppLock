@@ -46,6 +46,7 @@ public sealed class LockerWorker : BackgroundService
     // 失败锁定策略。配置变更时重建（见 ReloadConfig）
     private volatile AttemptThrottle _throttle = new();
     private readonly SettingsAuthorizationStore _settingsAuth = new();
+    private readonly DailyUsageTracker _dailyUsage = new();
 
     private volatile AppLockConfig _config = new();
     private FileSystemWatcher? _configWatcher;
@@ -360,6 +361,8 @@ public sealed class LockerWorker : BackgroundService
             foreach (int pid in _approvedPids.Keys.ToList())
                 if (!currentPids.Contains(pid)) _approvedPids.TryRemove(pid, out _);
 
+            UpdateDailyUsage(config);
+
             int delay = Math.Clamp(config.PollingIntervalMs, 50, 5000);
             EnsureUiRunning();
             try { await Task.Delay(delay, token); }
@@ -556,12 +559,84 @@ public sealed class LockerWorker : BackgroundService
         }
     }
 
+    private static string GetAppKey(ProtectedApp rule)
+        => Path.GetFileNameWithoutExtension(rule.FileName).ToLowerInvariant();
+
+    private static ProtectedApp? FindRule(AppLockConfig config, string appKey)
+        => config.ProtectedApps.FirstOrDefault(a =>
+            string.Equals(GetAppKey(a), appKey, StringComparison.OrdinalIgnoreCase));
+
+    private bool IsDailyLimitExceeded(string appKey, DateTimeOffset now)
+    {
+        var rule = FindRule(_config, appKey);
+        if (rule == null || rule.DailyUsageLimitMinutes <= 0)
+            return false;
+
+        bool active = _approvedPids.Values.Any(a =>
+            string.Equals(a.AppKey, appKey, StringComparison.OrdinalIgnoreCase));
+        return _dailyUsage.UpdateAndCheck(
+            appKey, active, now, rule.DailyUsageLimitMinutes);
+    }
+
+    private void UpdateDailyUsage(AppLockConfig config)
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var rule in config.ProtectedApps.Where(a =>
+                     a.Enabled && a.DailyUsageLimitMinutes > 0))
+        {
+            string appKey = GetAppKey(rule);
+            bool active = _approvedPids.Values.Any(a =>
+                string.Equals(a.AppKey, appKey, StringComparison.OrdinalIgnoreCase));
+
+            bool limitReached = _dailyUsage.UpdateAndCheck(
+                appKey, active, now, rule.DailyUsageLimitMinutes);
+
+            if (!limitReached) continue;
+
+            var pids = _approvedPids
+                .Where(a => string.Equals(a.Value.AppKey, appKey, StringComparison.OrdinalIgnoreCase))
+                .Select(a => a.Key)
+                .ToList();
+
+            foreach (int pid in pids)
+            {
+                try
+                {
+                    using var process = Process.GetProcessById(pid);
+                    if (!process.HasExited)
+                        process.Kill(entireProcessTree: true);
+                    _logger.LogInformation(
+                        "应用 {App} 达到每日使用时长上限，已终止进程 {Pid}。",
+                        appKey, pid);
+                }
+                catch { }
+            }
+
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("USAGE_LIMIT", appKey, "达到每日使用时长上限");
+        }
+    }
+
     private void HandleMatchedProcess(Process p, ProtectedApp rule, string? filePath)
     {
         string appKey = Path.GetFileNameWithoutExtension(rule.FileName).ToLowerInvariant();
 
         // 取配置快照，避免热重载过程中读到不一致状态
         var config = _config;
+
+        if (rule.DailyUsageLimitMinutes > 0 &&
+            _dailyUsage.UpdateAndCheck(
+                appKey,
+                _approvedPids.Values.Any(a =>
+                    string.Equals(a.AppKey, appKey, StringComparison.OrdinalIgnoreCase)),
+                DateTimeOffset.UtcNow,
+                rule.DailyUsageLimitMinutes))
+        {
+            TryKill(p, appKey, "达到每日使用时长上限");
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("USAGE_LIMIT", appKey, "达到每日使用时长上限");
+            return;
+        }
 
         // 已临时解锁
         if (_unlockCache.TryGetValue(appKey, out var expiry) && DateTimeOffset.UtcNow < expiry)
@@ -1708,6 +1783,18 @@ public sealed class LockerWorker : BackgroundService
 
         // 验证成功
         throttle.RecordSuccess();
+
+        var dailyRule = FindRule(config, appKey);
+        if (dailyRule?.DailyUsageLimitMinutes > 0 &&
+            _dailyUsage.UpdateAndCheck(
+                appKey, active: false, DateTimeOffset.UtcNow,
+                dailyRule.DailyUsageLimitMinutes))
+        {
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("USAGE_LIMIT", appKey, "密码正确，但当日使用时长已用完");
+            await writer.WriteLineAsync(IpcResponses.LimitReached);
+            return;
+        }
 
         // 临时解锁时长：命中验证时段则延续到时段结束（时段内只需验证一次），
         // 否则按配置的分钟数。判定必须在服务端，客户端判定可被绕过。

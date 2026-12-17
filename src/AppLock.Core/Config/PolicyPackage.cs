@@ -127,6 +127,9 @@ public sealed class PolicyPackage
                 return Fail($"应用分组名称无效：{app.FileName}", out error);
             }
 
+            if (app.DailyUsageLimitMinutes is < 0 or > 1440)
+                return Fail($"每日使用时长上限无效：{app.FileName}", out error);
+
             if (!IsValidSha256(app.Sha256))
                 return Fail($"应用哈希格式无效：{app.FileName}", out error);
 
