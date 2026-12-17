@@ -1509,6 +1509,65 @@ public partial class MainWindow
             : "未设置（退出时验证主密码）";
     }
 
+    private async void RunCompatibilityCheck_Click(object sender, RoutedEventArgs e)
+    {
+        var lines = new List<string>();
+
+        Version osVersion = Environment.OSVersion.Version;
+        string osName = osVersion.Build >= 22000 ? "Windows 11" : "Windows 10";
+        lines.Add($"系统：{osName} {osVersion}，{(Environment.Is64BitOperatingSystem ? "64 位" : "32 位")}");
+        lines.Add($"进程架构：{System.Runtime.InteropServices.RuntimeInformation.OSArchitecture}");
+
+        try
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var principal = new System.Security.Principal.WindowsPrincipal(identity);
+            bool elevated = principal.IsInRole(
+                System.Security.Principal.WindowsBuiltInRole.Administrator);
+            lines.Add($"当前身份：{identity.Name}，管理员={elevated}");
+        }
+        catch
+        {
+            lines.Add("当前身份：无法读取");
+        }
+
+        int sessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+        lines.Add($"当前会话：Session {sessionId}" +
+                  (sessionId == 0 ? "（Session 0 无法显示交互弹窗）" : string.Empty));
+
+        bool installed = ServiceInstaller.IsInstalled();
+        bool running = ServiceInstaller.IsRunning();
+        lines.Add($"后台服务：{(installed ? "已安装" : "未安装")}，{(running ? "运行中" : "未运行")}");
+
+        string? configJson = await ServiceClient.GetConfigAsync();
+        lines.Add($"配置 IPC：{(string.IsNullOrEmpty(configJson) ? "不可用" : "正常")}");
+
+        bool secureDesktopOk = false;
+        string secureDesktopDetail;
+        try
+        {
+            IntPtr desktop = Native.SecureDesktopHost.ProbeCreateDesktop();
+            secureDesktopOk = desktop != IntPtr.Zero;
+            if (desktop != IntPtr.Zero)
+                Native.SecureDesktopHost.ProbeCloseDesktop(desktop);
+
+            secureDesktopDetail = secureDesktopOk
+                ? "正常"
+                : $"失败（错误码 {Marshal.GetLastWin32Error()}）";
+        }
+        catch (Exception ex)
+        {
+            secureDesktopDetail = ex.Message;
+        }
+
+        lines.Add($"安全桌面 API：{secureDesktopDetail}");
+        lines.Add(secureDesktopOk && installed && running && !string.IsNullOrEmpty(configJson)
+            ? "结论：当前环境满足运行条件。"
+            : "结论：存在未满足项，请根据上方项目处理后再部署。");
+
+        CompatibilityReportText.Text = string.Join(Environment.NewLine, lines);
+    }
+
     private void InstallService_Click(object sender, RoutedEventArgs e)
     {
         string serviceExe = Path.Combine(AppContext.BaseDirectory, "AppLock.Service.exe");
