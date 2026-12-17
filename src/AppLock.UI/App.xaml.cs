@@ -22,12 +22,18 @@ public partial class App : Application
     /// <summary>是否正在退出（用于让主窗口的 Closing 拦截放行）。</summary>
     public static bool IsExiting { get; private set; }
 
+    /// <summary>是否处于本地布局预览模式（不连接服务）。</summary>
+    public static bool IsPreviewMode { get; private set; }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        IsPreviewMode = e.Args.Any(a =>
+            string.Equals(a, "--preview", StringComparison.OrdinalIgnoreCase));
 
         // 单实例：第二个实例只负责把已运行的窗口唤到前台
-        _guard = new SingleInstanceGuard("AppLock.UI.SingleInstance");
+        _guard = new SingleInstanceGuard(
+            IsPreviewMode ? "AppLock.UI.Preview" : "AppLock.UI.SingleInstance");
         if (!_guard.IsFirstInstance)
         {
             _guard.SignalExistingInstance();
@@ -43,6 +49,15 @@ public partial class App : Application
 
         // 托盘图标不在这里无条件创建：先读「隐藏托盘图标」配置再决定，
         // 否则先建再隐藏的间隙里会出现图标，读取失败时还会一直留在托盘。
+
+        if (IsPreviewMode)
+        {
+            ShutdownMode = ShutdownMode.OnMainWindowClose;
+            var preview = new MainWindow();
+            MainWindow = preview;
+            preview.Show();
+            return;
+        }
 
         // 通知服务：UI 已启动，恢复「UI 缺失自动拉起」的守护。
         // 不阻塞启动（服务未运行时自然失败，不影响 UI）。

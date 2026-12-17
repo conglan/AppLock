@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using AppLock.Core.Apps;
 using AppLock.Core.Config;
@@ -30,6 +31,7 @@ public partial class MainWindow
     private const string ReleasePageUrl = "https://github.com/conglan/AppLock/releases";
     private const string LatestReleaseApi =
         "https://api.github.com/repos/conglan/AppLock/releases/latest";
+    private const int WM_GETMINMAXINFO = 0x0024;
 
     private AppLockConfig _config = new();
     private readonly ObservableCollection<ProtectedApp> _apps = new();
@@ -80,11 +82,59 @@ public partial class MainWindow
 
         Loaded += OnLoaded;
         Closing += OnClosing;
+        StateChanged += OnStateChanged;
         IsVisibleChanged += OnIsVisibleChanged;
 
         // 垂直滚动条会占用视图宽度：出现/消失时同步表头右边距，否则固定列会错位
         AppsListView.AddHandler(ScrollViewer.ScrollChangedEvent,
             new ScrollChangedEventHandler((_, _) => UpdateAppsHeaderMargin()));
+
+        UpdateSelectionDependentButtons();
+    }
+
+    private void OnStateChanged(object? sender, EventArgs e)
+    {
+        if (WindowState == WindowState.Maximized)
+            WindowState = WindowState.Normal;
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        if (PresentationSource.FromVisual(this) is HwndSource source)
+            source.AddHook(WindowProcedure);
+    }
+
+    private IntPtr WindowProcedure(
+        IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message != WM_GETMINMAXINFO || lParam == IntPtr.Zero)
+            return IntPtr.Zero;
+
+        var info = Marshal.PtrToStructure<MinMaxInfo>(lParam);
+        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+        info.MinTrackSize.X = (int)Math.Ceiling(MinWidth * dpi.DpiScaleX);
+        info.MinTrackSize.Y = (int)Math.Ceiling(MinHeight * dpi.DpiScaleY);
+        Marshal.StructureToPtr(info, lParam, fDeleteOld: false);
+        handled = true;
+        return IntPtr.Zero;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MinMaxInfo
+    {
+        public NativePoint Reserved;
+        public NativePoint MaxSize;
+        public NativePoint MaxPosition;
+        public NativePoint MinTrackSize;
+        public NativePoint MaxTrackSize;
     }
 
     /// <summary>
@@ -148,6 +198,8 @@ public partial class MainWindow
     /// <summary>关闭窗口时隐藏到托盘，而不是退出程序。</summary>
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        if (App.IsPreviewMode) return;
+
         // 真正退出时（托盘菜单「退出」）不拦截
         if (App.IsExiting) return;
 
@@ -242,6 +294,12 @@ public partial class MainWindow
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        if (App.IsPreviewMode)
+        {
+            LoadPreviewConfig();
+            return;
+        }
+
         // 开机自启时服务可能尚未就绪：多试几次，避免把默认值当成真实配置显示
         await LoadConfigAsync(attempts: 3);
         RefreshApps();
@@ -261,6 +319,63 @@ public partial class MainWindow
         {
             _ = Dispatcher.BeginInvoke(new Action(PromptFirstTimePassword));
         }
+    }
+
+    private void LoadPreviewConfig()
+    {
+        _config = new AppLockConfig
+        {
+            PasswordConfigured = true,
+            ProtectionEnabled = true,
+            TempUnlockMinutes = 10,
+            TempUnlockGlobal = true,
+            ProtectedApps =
+            {
+                new ProtectedApp
+                {
+                    DisplayName = "记事本",
+                    FileName = "notepad.exe",
+                    ExecutablePath = @"C:\Windows\System32\notepad.exe",
+                    Group = "办公",
+                    DailyUsageLimitMinutes = 60,
+                    Enabled = true
+                },
+                new ProtectedApp
+                {
+                    DisplayName = "计算器",
+                    FileName = "calc.exe",
+                    ExecutablePath = @"C:\Windows\System32\calc.exe",
+                    Group = "工具",
+                    Enabled = true
+                },
+                new ProtectedApp
+                {
+                    DisplayName = "命令提示符",
+                    FileName = "cmd.exe",
+                    ExecutablePath = @"C:\Windows\System32\cmd.exe",
+                    Group = "开发",
+                    DailyUsageLimitMinutes = 30,
+                    Enabled = false
+                }
+            },
+            AllowedWindows =
+            {
+                new TimeWindow
+                {
+                    Days = { DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday,
+                             DayOfWeek.Thursday, DayOfWeek.Friday },
+                    Start = "09:00",
+                    End = "18:00"
+                }
+            },
+            TrustedParents = { "code*" }
+        };
+        _configLoaded = true;
+        _allowedWindows = _config.AllowedWindows.Select(w => w.Clone()).ToList();
+        ApplyImportedConfigToUi();
+        PasswordStatusText.Text = "预览模式：未连接后台服务";
+        PolicyStatusText.Text = "预览模式：策略导入导出不会执行。";
+        UpdateStatusText.Text = "预览模式：版本更新检查不会执行。";
     }
 
     /// <summary>首次启动时引导设置密码。</summary>
@@ -335,11 +450,10 @@ public partial class MainWindow
         }
         else
         {
-            // 服务不可用：尝试本地读取（管理员/开发场景）。
-            // 普通权限下 ConfigStore.Load() 会因 ACL 拒绝而静默返回默认配置，
-            // 因此这里**不能**把 _configLoaded 置为 true —— 否则后续保存会用
-            // 空配置覆盖磁盘上的真实配置。
-            _config = ConfigStore.Load();
+            // 服务不可用：如果界面已经加载过真实配置，保留当前列表，
+            // 刷新失败不能把用户正在看的分组/应用清空。
+            if (!_configLoaded && _config.ProtectedApps.Count == 0)
+                _config = ConfigStore.Load();
             _configLoaded = false;
         }
 
@@ -393,7 +507,7 @@ public partial class MainWindow
             RefreshSystemStatus();
 
             // 托盘可见性也依赖配置，这里同步一次
-            if (Application.Current is App app)
+            if (!App.IsPreviewMode && Application.Current is App app)
                 app.SetTrayIconVisible(!_config.HideTrayIcon);
 
             // 首次启动的密码引导也需要在拿到真配置后再判定
@@ -535,6 +649,7 @@ public partial class MainWindow
         }
 
         EmptyAppsHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSelectionDependentButtons();
         UpdateStatus();
 
         // 项数变化可能引起滚动条出现/消失，重新对齐表头
@@ -549,6 +664,21 @@ public partial class MainWindow
         return filter == UngroupedFilter
             ? group.Length == 0
             : group.Equals(filter, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void AppsSelection_Changed(object sender, SelectionChangedEventArgs e)
+        => UpdateSelectionDependentButtons();
+
+    private void UpdateSelectionDependentButtons()
+    {
+        bool hasSelection = AppsListView.SelectedItems.Count > 0;
+        RemoveAppButton.IsEnabled = hasSelection;
+        EnableSelectedButton.IsEnabled = hasSelection;
+        DisableSelectedButton.IsEnabled = hasSelection;
+        SetGroupButton.IsEnabled = hasSelection;
+        AppScheduleButton.IsEnabled = hasSelection;
+        EditAppScheduleButton.IsEnabled = hasSelection;
+        SetDailyUsageLimitButton.IsEnabled = hasSelection;
     }
 
     private static bool MatchesAppSearch(ProtectedApp app, string search)
@@ -600,16 +730,6 @@ public partial class MainWindow
     {
         if (_suppressGroupFilter) return;
         RefreshApps();
-    }
-
-    private void MoreActions_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement { ContextMenu: { } menu } target)
-            return;
-
-        menu.PlacementTarget = target;
-        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
-        menu.IsOpen = true;
     }
 
     private async void SetGroup_Click(object sender, RoutedEventArgs e)
@@ -910,19 +1030,18 @@ public partial class MainWindow
     /// <summary>为选中的应用设置例外：继承全局验证时段，或任何时间都按解锁时长。</summary>
     private async void AppSchedule_Click(object sender, RoutedEventArgs e)
     {
-        if (AppsListView.SelectedItem is not ProtectedApp selected)
+        var selected = AppsListView.SelectedItems.Cast<ProtectedApp>().ToList();
+        if (selected.Count == 0)
         {
-            MessageBox.Show("请先在列表中选择应用。", "AppLock",
+            MessageBox.Show("请先在列表中选择一个或多个应用。", "AppLock",
                 MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
-        string current = selected.ScheduleMode == ScheduleMode.Disabled
-            ? "不使用验证时段（始终按解锁时长）"
-            : "继承全局时段";
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
 
         var result = MessageBox.Show(
-            $"「{selected.DisplayName}」当前：{current}\n\n" +
+            $"将同时修改选中的 {selected.Count} 个应用。\n\n" +
             $"全局时段：{ScheduleEvaluator.Describe(_allowedWindows)}\n\n" +
             "是 = 继承全局时段（时段内只需验证一次）\n" +
             "否 = 不使用时段（始终按解锁时长）\n" +
@@ -931,9 +1050,11 @@ public partial class MainWindow
 
         if (result == MessageBoxResult.Cancel) return;
 
-        selected.ScheduleMode = result == MessageBoxResult.Yes
+        var mode = result == MessageBoxResult.Yes
             ? ScheduleMode.Inherit
             : ScheduleMode.Disabled;
+        foreach (var app in selected)
+            app.ScheduleMode = mode;
 
         RefreshApps();
         await PushConfigAsync();
@@ -941,20 +1062,24 @@ public partial class MainWindow
 
     private async void EditAppSchedule_Click(object sender, RoutedEventArgs e)
     {
-        if (AppsListView.SelectedItem is not ProtectedApp selected)
+        var selected = AppsListView.SelectedItems.Cast<ProtectedApp>().ToList();
+        if (selected.Count == 0)
         {
-            MessageBox.Show("请先在列表中选择应用。", "AppLock",
+            MessageBox.Show("请先在列表中选择一个或多个应用。", "AppLock",
                 MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
         if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
 
-        var editor = new ScheduleEditorWindow(selected.AllowedWindows) { Owner = this };
+        var editor = new ScheduleEditorWindow(selected[0].AllowedWindows) { Owner = this };
         if (editor.ShowDialog() != true) return;
 
-        selected.ScheduleMode = ScheduleMode.Custom;
-        selected.AllowedWindows = editor.Result.Select(w => w.Clone()).ToList();
+        foreach (var app in selected)
+        {
+            app.ScheduleMode = ScheduleMode.Custom;
+            app.AllowedWindows = editor.Result.Select(w => w.Clone()).ToList();
+        }
 
         RefreshApps();
         await PushConfigAsync();

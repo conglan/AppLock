@@ -4,8 +4,8 @@
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
                  Title="AppLock · 应用锁"
                  Icon="/AppLock.UI;component/app.ico"
-                 Width="1000" Height="680"
-                 MinWidth="820" MinHeight="560"
+                 Width="1100" Height="700"
+                 MinWidth="1100" MinHeight="700"
                  WindowStartupLocation="CenterScreen"
                  ExtendsContentIntoTitleBar="True"
                  WindowBackdropType="Mica">
@@ -17,7 +17,7 @@
         </Grid.RowDefinitions>
 
         <!-- 标题栏 -->
-        <ui:TitleBar Grid.Row="0" Title="AppLock · 应用锁" ShowMaximize="True" ShowMinimize="True" />
+        <ui:TitleBar Grid.Row="0" Title="AppLock · 应用锁" ShowMaximize="False" ShowMinimize="True" />
 
         <!-- 主体：左侧导航 + 右侧内容 -->
         <Grid Grid.Row="1">
@@ -87,67 +87,69 @@
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
 
                                 <ui:Button Grid.Column="0" Content="添加" Height="36"
                                            Icon="{ui:SymbolIcon Add24}" Appearance="Primary"
                                            Padding="14,0" Margin="0,0,8,0"
                                            Click="AddApp_Click" />
-                                <ui:Button Grid.Column="1" Content="移除" Height="36"
+                                <ui:Button x:Name="RemoveAppButton" Grid.Column="1" Content="移除" Height="36"
                                            Icon="{ui:SymbolIcon Delete24}" Appearance="Secondary"
-                                           Padding="14,0" Margin="0,0,8,0"
+                                           Padding="14,0" Margin="0,0,8,0" IsEnabled="False"
                                            Click="RemoveApp_Click" />
-                                <ui:Button Grid.Column="2" Content="刷新" Height="36"
-                                           Icon="{ui:SymbolIcon ArrowClockwise24}"
-                                           Appearance="Secondary" Padding="14,0"
-                                           Margin="0,0,12,0" Click="RefreshApps_Click" />
-                                <ui:TextBox Grid.Column="3" x:Name="AppSearchBox"
-                                            Height="36" MinWidth="220"
-                                            PlaceholderText="搜索"
-                                            VerticalContentAlignment="Center"
-                                            TextChanged="AppSearch_Changed" />
+                                <ui:Button x:Name="EnableSelectedButton" Grid.Column="2" Content="启用" Height="36"
+                                           Icon="{ui:SymbolIcon Play24}" Appearance="Secondary"
+                                           Padding="14,0" Margin="0,0,8,0" IsEnabled="False"
+                                           Click="EnableSelected_Click" />
+                                <ui:Button x:Name="DisableSelectedButton" Grid.Column="3" Content="停用" Height="36"
+                                           Icon="{ui:SymbolIcon Pause24}" Appearance="Secondary"
+                                           Padding="14,0" Margin="0,0,8,0" IsEnabled="False"
+                                           Click="DisableSelected_Click" />
+                                <ui:Button x:Name="SetGroupButton" Grid.Column="4" Content="设置分组" Height="36"
+                                           Icon="{ui:SymbolIcon Tag24}" Appearance="Secondary"
+                                           Padding="14,0" Margin="0,0,8,0" IsEnabled="False"
+                                           Click="SetGroup_Click" />
+                                <ui:Button x:Name="AppScheduleButton" Grid.Column="5" Content="时段策略" Height="36"
+                                           Icon="{ui:SymbolIcon Clock24}" Appearance="Secondary"
+                                           Padding="14,0" Margin="0,0,8,0" IsEnabled="False"
+                                           Click="AppSchedule_Click" />
+                                <ui:Button x:Name="EditAppScheduleButton" Grid.Column="6" Content="自定义时段" Height="36"
+                                           Icon="{ui:SymbolIcon Clock24}" Appearance="Secondary"
+                                           Padding="14,0" Margin="0,0,8,0" IsEnabled="False"
+                                           Click="EditAppSchedule_Click" />
+                                <ui:Button x:Name="SetDailyUsageLimitButton" Grid.Column="7" Content="每日时长" Height="36"
+                                           Icon="{ui:SymbolIcon Clock24}" Appearance="Secondary"
+                                           Padding="14,0" IsEnabled="False"
+                                           Click="SetDailyUsageLimit_Click" />
                             </Grid>
 
                             <Grid Grid.Row="1" Margin="0,10,0,0">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
 
-                                <ui:Button Grid.Column="0" Content="启用" Height="36"
-                                           Icon="{ui:SymbolIcon Play24}" Appearance="Secondary"
-                                           Padding="14,0" Margin="0,0,8,0"
-                                           Click="EnableSelected_Click" />
-                                <ui:Button Grid.Column="1" Content="停用" Height="36"
-                                           Icon="{ui:SymbolIcon Pause24}" Appearance="Secondary"
-                                           Padding="14,0" Margin="0,0,18,0"
-                                           Click="DisableSelected_Click" />
-                                <TextBlock Grid.Column="2" Text="分组"
-                                           VerticalAlignment="Center"
-                                           Margin="0,0,10,0" />
-                                <ComboBox Grid.Column="3" x:Name="GroupFilterCombo"
+                                <ui:TextBox Grid.Column="0" x:Name="AppSearchBox"
+                                            Height="36" MinWidth="220"
+                                            PlaceholderText="搜索"
+                                            VerticalContentAlignment="Center"
+                                            TextChanged="AppSearch_Changed" />
+                                <ComboBox Grid.Column="1" x:Name="GroupFilterCombo"
                                           Height="36" Width="300"
                                           HorizontalAlignment="Left"
+                                          Margin="12,0,0,0"
                                           VerticalContentAlignment="Center"
                                           SelectionChanged="GroupFilter_Changed" />
-                                <ui:Button Grid.Column="4" Content="更多" Height="36"
-                                           Icon="{ui:SymbolIcon MoreHorizontal24}"
+                                <ui:Button Grid.Column="2" Content="刷新" Height="36"
+                                           Icon="{ui:SymbolIcon ArrowClockwise24}"
                                            Appearance="Secondary" Padding="14,0"
-                                           Margin="12,0,0,0"
-                                           Click="MoreActions_Click">
-                                    <ui:Button.ContextMenu>
-                                        <ContextMenu>
-                                            <MenuItem Header="设置分组…" Click="SetGroup_Click" />
-                                            <MenuItem Header="时段策略…" Click="AppSchedule_Click" />
-                                            <MenuItem Header="自定义时段…" Click="EditAppSchedule_Click" />
-                                            <MenuItem Header="每日使用时长…" Click="SetDailyUsageLimit_Click" />
-                                        </ContextMenu>
-                                    </ui:Button.ContextMenu>
-                                </ui:Button>
+                                           Margin="12,0,0,0" Click="RefreshApps_Click" />
                             </Grid>
                         </Grid>
                     </Border>
@@ -163,22 +165,24 @@
                             <!-- 右边距由代码随滚动条出现/消失动态调整，保证与行对齐 -->
                             <Grid x:Name="AppsHeader" Grid.Row="0" Margin="16,12,16,8">
                                 <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="56" />
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="130" />
                                     <ColumnDefinition Width="160" />
                                     <ColumnDefinition Width="90" />
                                     <ColumnDefinition Width="80" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="应用" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="1" Text="分组" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="2" Text="发布者" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="3" Text="每日上限" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="4" Text="状态" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="1" Text="应用" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="2" Text="分组" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="3" Text="发布者" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="4" Text="每日上限" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="5" Text="状态" FontWeight="SemiBold" />
                             </Grid>
 
                             <Separator Grid.Row="0" VerticalAlignment="Bottom" />
 
-                            <ListView x:Name="AppsListView" Grid.Row="1" Margin="8,0,8,8" SelectionMode="Extended"
+                            <ListView x:Name="AppsListView" Grid.Row="1" Margin="8,0,8,8" SelectionMode="Multiple"
+                                      SelectionChanged="AppsSelection_Changed"
                                       BorderThickness="0" Background="Transparent"
                                       ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                 <!-- 关键：ListViewItem 默认 HorizontalContentAlignment=Left，
@@ -198,13 +202,17 @@
                                     <DataTemplate>
                                         <Grid Margin="8,6">
                                             <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="56" />
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="130" />
                                                 <ColumnDefinition Width="160" />
                                                 <ColumnDefinition Width="90" />
                                                 <ColumnDefinition Width="80" />
                                             </Grid.ColumnDefinitions>
-                                            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                            <CheckBox Grid.Column="0"
+                                                      IsChecked="{Binding RelativeSource={RelativeSource AncestorType=ListViewItem}, Path=IsSelected, Mode=TwoWay}"
+                                                      VerticalAlignment="Center" HorizontalAlignment="Center" />
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="14,0,0,0">
                                                 <Image Source="{Binding IconSource}" Width="24" Height="24"
                                                        Margin="0,0,10,0" VerticalAlignment="Center" />
                                                 <StackPanel>
@@ -212,13 +220,13 @@
                                                     <TextBlock Text="{Binding FileName}" Style="{StaticResource HintText}" />
                                                 </StackPanel>
                                             </StackPanel>
-                                            <TextBlock Grid.Column="1" Text="{Binding Group}"
+                                            <TextBlock Grid.Column="2" Text="{Binding Group}"
                                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Grid.Column="2" Text="{Binding Publisher}"
+                                            <TextBlock Grid.Column="3" Text="{Binding Publisher}"
                                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Grid.Column="3" Text="{Binding UsageLimitText}"
+                                            <TextBlock Grid.Column="4" Text="{Binding UsageLimitText}"
                                                        VerticalAlignment="Center" />
-                                            <TextBlock Grid.Column="4" Text="{Binding StatusText}"
+                                            <TextBlock Grid.Column="5" Text="{Binding StatusText}"
                                                        VerticalAlignment="Center" />
                                         </Grid>
                                     </DataTemplate>
