@@ -31,6 +31,18 @@ public partial class ScheduleEditorWindow
 
     private void AddRow_Click(object sender, RoutedEventArgs e) => Rows.Add(TimeRow.Weekdays());
 
+    private void Preset_Click(object sender, RoutedEventArgs e)
+    {
+        string preset = (sender as FrameworkElement)?.Tag as string ?? string.Empty;
+        Rows.Clear();
+        Rows.Add(preset switch
+        {
+            "daily" => TimeRow.Daily(),
+            "weekend" => TimeRow.Weekend(),
+            _ => TimeRow.Weekdays()
+        });
+    }
+
     private void RemoveRow_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is TimeRow row)
@@ -88,6 +100,23 @@ public sealed class TimeRow
         Wed = true,
         Thu = true,
         Fri = true
+    };
+
+    public static TimeRow Daily() => new()
+    {
+        Mon = true,
+        Tue = true,
+        Wed = true,
+        Thu = true,
+        Fri = true,
+        Sat = true,
+        Sun = true
+    };
+
+    public static TimeRow Weekend() => new()
+    {
+        Sat = true,
+        Sun = true
     };
 
     public static TimeRow From(TimeWindow window)

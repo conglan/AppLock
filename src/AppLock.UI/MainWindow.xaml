@@ -83,6 +83,9 @@
                                    Click="RefreshApps_Click" Margin="0,0,8,0" />
                         <ui:Button Content="时段策略" Icon="{ui:SymbolIcon Clock24}" Appearance="Secondary"
                                    Click="AppSchedule_Click" Margin="0,0,12,0" />
+                        <ui:Button Content="自定义时段…" Icon="{ui:SymbolIcon Clock24}"
+                                   Appearance="Secondary" Margin="0,0,12,0"
+                                   Click="EditAppSchedule_Click" />
                         <ComboBox x:Name="GroupFilterCombo" Width="150" Height="32"
                                   VerticalContentAlignment="Center"
                                   SelectionChanged="GroupFilter_Changed" />

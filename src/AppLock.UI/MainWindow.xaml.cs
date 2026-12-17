@@ -910,7 +910,8 @@ public partial class MainWindow
             $"「{selected.DisplayName}」当前：{current}\n\n" +
             $"全局时段：{ScheduleEvaluator.Describe(_allowedWindows)}\n\n" +
             "是 = 继承全局时段（时段内只需验证一次）\n" +
-            "否 = 不使用时段（始终按解锁时长）",
+            "否 = 不使用时段（始终按解锁时长）\n" +
+            "如需维护窗口或独立时段，请使用「自定义时段…」按钮。",
             "验证时段策略", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
 
         if (result == MessageBoxResult.Cancel) return;
@@ -918,6 +919,27 @@ public partial class MainWindow
         selected.ScheduleMode = result == MessageBoxResult.Yes
             ? ScheduleMode.Inherit
             : ScheduleMode.Disabled;
+
+        RefreshApps();
+        await PushConfigAsync();
+    }
+
+    private async void EditAppSchedule_Click(object sender, RoutedEventArgs e)
+    {
+        if (AppsListView.SelectedItem is not ProtectedApp selected)
+        {
+            MessageBox.Show("请先在列表中选择应用。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
+        var editor = new ScheduleEditorWindow(selected.AllowedWindows) { Owner = this };
+        if (editor.ShowDialog() != true) return;
+
+        selected.ScheduleMode = ScheduleMode.Custom;
+        selected.AllowedWindows = editor.Result.Select(w => w.Clone()).ToList();
 
         RefreshApps();
         await PushConfigAsync();

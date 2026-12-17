@@ -91,8 +91,16 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
-            <ui:Button Grid.Column="0" Content="添加时段" Icon="{ui:SymbolIcon Add24}"
-                       Click="AddRow_Click" />
+            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                <ui:Button Content="添加时段" Icon="{ui:SymbolIcon Add24}"
+                           Click="AddRow_Click" Margin="0,0,8,0" />
+                <ui:Button Content="工作日" Appearance="Secondary"
+                           Click="Preset_Click" Tag="weekdays" Margin="0,0,8,0" />
+                <ui:Button Content="每天" Appearance="Secondary"
+                           Click="Preset_Click" Tag="daily" Margin="0,0,8,0" />
+                <ui:Button Content="周末" Appearance="Secondary"
+                           Click="Preset_Click" Tag="weekend" />
+            </StackPanel>
             <ui:Button Grid.Column="2" Content="取消" Appearance="Secondary"
                        Click="Cancel_Click" Margin="0,0,8,0" />
             <ui:Button Grid.Column="3" Content="保存" Appearance="Primary"
