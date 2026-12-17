@@ -1,6 +1,9 @@
 #requires -Version 7
+param(
+    [switch]$ConfirmSwitch
+)
 # AppLock 安全桌面模式下「密码弹窗是否可直接键盘输入」真机验证
-# 用法（管理员）：pwsh -NoProfile -File .\scripts\prompt-secure-test.ps1
+# 用法（管理员、确认桌面可切换）：pwsh -NoProfile -File .\scripts\prompt-secure-test.ps1 -ConfirmSwitch
 #
 # 流程：临时打开 UseSecureDesktop → 启动受保护应用 → 等安全桌面出现 →
 #       读 prompt-debug.log（判定窗口是否拿到前台）→ 用 ESC 验证键盘可达 →
@@ -13,6 +16,12 @@
 #   3. 若 ESC 三轮都没反应，自动把桌面切回 Default 并结束，不让机器卡在黑屏。
 
 $ErrorActionPreference = 'Continue'
+
+if (-not $ConfirmSwitch) {
+    Write-Host "此脚本会切换当前用户桌面，可能造成黑屏或无法操作。" -ForegroundColor Red
+    Write-Host "如确认要执行真机安全桌面测试，请显式添加 -ConfirmSwitch。" -ForegroundColor Yellow
+    exit 2
+}
 
 # 提权运行时控制台输出看不到，统一记到 transcript
 $transcript = Join-Path $env:TEMP 'applock-secure-test.log'

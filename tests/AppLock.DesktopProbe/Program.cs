@@ -1,10 +1,12 @@
 // 安全桌面能力探测（独立验证程序）
 // 用法：dotnet run --project tests/AppLock.DesktopProbe
+// 默认只创建、绑定和关闭桌面，**绝不切换当前用户桌面**。
+// 真实切换必须显式加：-- --switch
 //
 // 验证：
 //   1. CreateDesktop 是否成功
 //   2. SetThreadDesktop 是否成功
-//   3. SwitchDesktop 是否成功
+//   3. SwitchDesktop 是否成功（仅在显式 --switch 时执行）
 //   4. OpenInputDesktop 是否可获取
 //   5. 桌面名称是否正确
 
@@ -12,6 +14,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 int passed = 0, failed = 0;
+bool allowSwitch = args.Contains("--switch", StringComparer.OrdinalIgnoreCase);
 
 void Check(string name, bool ok, string? detail = null)
 {
@@ -78,20 +81,27 @@ if (desk != IntPtr.Zero)
 
     Check("SetThreadDesktop 至少一种方案成功", boundA || boundB);
 
-    // 5. 切换桌面（会短暂黑屏，立即切回）
-    bool switched = Native.Switch(desk);
-    Check("SwitchDesktop 成功", switched,
-        switched ? null : $"Win32 错误码 {Marshal.GetLastWin32Error()}");
-
-    if (switched)
+    // 5. 切换桌面：默认跳过，避免把用户会话切到无 shell 的桌面。
+    if (!allowSwitch)
     {
-        // 立即切回输入桌面
-        IntPtr back = Native.OpenInput(0, false, 0x0100);
-        if (back != IntPtr.Zero)
+        Console.WriteLine("    [SKIP] 未指定 --switch，未执行 SwitchDesktop。");
+    }
+    else
+    {
+        bool switched = Native.Switch(desk);
+        Check("SwitchDesktop 成功", switched,
+            switched ? null : $"Win32 错误码 {Marshal.GetLastWin32Error()}");
+
+        if (switched)
         {
-            Native.Switch(back);
-            Native.Close(back);
-            Console.WriteLine("    已切回原桌面");
+            // 立即切回输入桌面
+            IntPtr back = Native.OpenInput(0, false, 0x0100);
+            if (back != IntPtr.Zero)
+            {
+                Native.Switch(back);
+                Native.Close(back);
+                Console.WriteLine("    已切回原桌面");
+            }
         }
     }
 
