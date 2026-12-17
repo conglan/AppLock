@@ -74,37 +74,47 @@
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <WrapPanel Grid.Row="0" Margin="0,0,0,12">
-                        <ui:Button Content="添加应用" Icon="{ui:SymbolIcon Add24}" Appearance="Primary"
+                    <Grid Grid.Row="0" Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <ui:Button Grid.Column="0" Content="添加应用"
+                                   Icon="{ui:SymbolIcon Add24}" Appearance="Primary"
                                    Click="AddApp_Click" Margin="0,0,8,0" />
-                        <ui:Button Content="移除选中" Icon="{ui:SymbolIcon Delete24}" Appearance="Secondary"
-                                   Click="RemoveApp_Click" Margin="0,0,8,0" />
-                        <ui:Button Content="刷新" Icon="{ui:SymbolIcon ArrowClockwise24}" Appearance="Secondary"
-                                   Click="RefreshApps_Click" Margin="0,0,8,0" />
-                        <ui:Button Content="时段策略" Icon="{ui:SymbolIcon Clock24}" Appearance="Secondary"
-                                   Click="AppSchedule_Click" Margin="0,0,12,0" />
-                        <ui:Button Content="自定义时段…" Icon="{ui:SymbolIcon Clock24}"
-                                   Appearance="Secondary" Margin="0,0,12,0"
-                                   Click="EditAppSchedule_Click" />
-                        <ui:Button Content="每日时长…" Icon="{ui:SymbolIcon Clock24}"
-                                   Appearance="Secondary" Margin="0,0,12,0"
-                                   Click="SetDailyUsageLimit_Click" />
-                        <ComboBox x:Name="GroupFilterCombo" Width="150" Height="32"
+                        <ui:Button Grid.Column="1" Icon="{ui:SymbolIcon ArrowClockwise24}"
+                                   Appearance="Secondary" ToolTip="刷新应用列表"
+                                   Click="RefreshApps_Click" Padding="10" Margin="0,0,8,0" />
+                        <ui:TextBox Grid.Column="2" x:Name="AppSearchBox" Height="32"
+                                    PlaceholderText="搜索应用、发布者或分组"
+                                    VerticalContentAlignment="Center" Margin="8,0,12,0"
+                                    TextChanged="AppSearch_Changed" />
+                        <ComboBox Grid.Column="3" x:Name="GroupFilterCombo" Width="170" Height="32"
                                   VerticalContentAlignment="Center"
                                   SelectionChanged="GroupFilter_Changed" />
-                        <ui:Button Content="设置分组…" Icon="{ui:SymbolIcon Tag24}"
-                                   Appearance="Secondary" Margin="8,0,0,0"
-                                   Click="SetGroup_Click" />
-                        <ui:TextBox x:Name="AppSearchBox" Width="180" Height="32"
-                                    PlaceholderText="搜索应用、发布者或分组"
-                                    Margin="8,0,0,0" TextChanged="AppSearch_Changed" />
-                        <ui:Button Content="启用选中" Icon="{ui:SymbolIcon Play24}"
-                                   Appearance="Secondary" Margin="8,0,0,0"
-                                   Click="EnableSelected_Click" />
-                        <ui:Button Content="停用选中" Icon="{ui:SymbolIcon Pause24}"
-                                   Appearance="Secondary" Margin="8,0,0,0"
-                                   Click="DisableSelected_Click" />
-                    </WrapPanel>
+                        <ui:Button Grid.Column="4" Content="更多操作"
+                                   Icon="{ui:SymbolIcon MoreHorizontal24}"
+                                   Appearance="Secondary" Padding="12,0"
+                                   Margin="8,0,0,0" Click="MoreActions_Click">
+                            <ui:Button.ContextMenu>
+                                <ContextMenu>
+                                    <MenuItem Header="启用选中" Click="EnableSelected_Click" />
+                                    <MenuItem Header="停用选中" Click="DisableSelected_Click" />
+                                    <Separator />
+                                    <MenuItem Header="设置分组…" Click="SetGroup_Click" />
+                                    <MenuItem Header="时段策略…" Click="AppSchedule_Click" />
+                                    <MenuItem Header="自定义时段…" Click="EditAppSchedule_Click" />
+                                    <MenuItem Header="每日使用时长…" Click="SetDailyUsageLimit_Click" />
+                                    <Separator />
+                                    <MenuItem Header="移除选中" Click="RemoveApp_Click" />
+                                </ContextMenu>
+                            </ui:Button.ContextMenu>
+                        </ui:Button>
+                    </Grid>
 
                     <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="0">
                         <Grid>

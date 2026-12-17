@@ -602,6 +602,16 @@ public partial class MainWindow
         RefreshApps();
     }
 
+    private void MoreActions_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { ContextMenu: { } menu } target)
+            return;
+
+        menu.PlacementTarget = target;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
+
     private async void SetGroup_Click(object sender, RoutedEventArgs e)
     {
         var selected = AppsListView.SelectedItems
