@@ -82,7 +82,13 @@
                         <ui:Button Content="刷新" Icon="{ui:SymbolIcon ArrowClockwise24}" Appearance="Secondary"
                                    Click="RefreshApps_Click" Margin="0,0,8,0" />
                         <ui:Button Content="时段策略" Icon="{ui:SymbolIcon Clock24}" Appearance="Secondary"
-                                   Click="AppSchedule_Click" />
+                                   Click="AppSchedule_Click" Margin="0,0,12,0" />
+                        <ComboBox x:Name="GroupFilterCombo" Width="150" Height="32"
+                                  VerticalContentAlignment="Center"
+                                  SelectionChanged="GroupFilter_Changed" />
+                        <ui:Button Content="设置分组…" Icon="{ui:SymbolIcon Tag24}"
+                                   Appearance="Secondary" Margin="8,0,0,0"
+                                   Click="SetGroup_Click" />
                     </StackPanel>
 
                     <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="0">
@@ -97,17 +103,19 @@
                             <Grid x:Name="AppsHeader" Grid.Row="0" Margin="16,12,16,8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="130" />
                                     <ColumnDefinition Width="160" />
                                     <ColumnDefinition Width="80" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="应用" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="1" Text="发布者" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="2" Text="状态" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="1" Text="分组" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="2" Text="发布者" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="3" Text="状态" FontWeight="SemiBold" />
                             </Grid>
 
                             <Separator Grid.Row="0" VerticalAlignment="Bottom" />
 
-                            <ListView x:Name="AppsListView" Grid.Row="1" Margin="8,0,8,8" SelectionMode="Single"
+                            <ListView x:Name="AppsListView" Grid.Row="1" Margin="8,0,8,8" SelectionMode="Extended"
                                       BorderThickness="0" Background="Transparent"
                                       ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                 <!-- 关键：ListViewItem 默认 HorizontalContentAlignment=Left，
@@ -128,6 +136,7 @@
                                         <Grid Margin="8,6">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="130" />
                                                 <ColumnDefinition Width="160" />
                                                 <ColumnDefinition Width="80" />
                                             </Grid.ColumnDefinitions>
@@ -139,9 +148,11 @@
                                                     <TextBlock Text="{Binding FileName}" Style="{StaticResource HintText}" />
                                                 </StackPanel>
                                             </StackPanel>
-                                            <TextBlock Grid.Column="1" Text="{Binding Publisher}"
+                                            <TextBlock Grid.Column="1" Text="{Binding Group}"
                                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                            <ui:SymbolIcon Grid.Column="2" Symbol="CheckmarkCircle24"
+                                            <TextBlock Grid.Column="2" Text="{Binding Publisher}"
+                                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                            <ui:SymbolIcon Grid.Column="3" Symbol="CheckmarkCircle24"
                                                            Foreground="{StaticResource SuccessBrush}"
                                                            VerticalAlignment="Center" />
                                         </Grid>

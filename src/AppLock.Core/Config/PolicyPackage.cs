@@ -113,6 +113,13 @@ public sealed class PolicyPackage
                 return Fail($"应用信息过长：{app.FileName}", out error);
             }
 
+            if ((app.Group?.Length ?? 0) > 100 ||
+                (app.Group?.Contains('\r') ?? false) ||
+                (app.Group?.Contains('\n') ?? false))
+            {
+                return Fail($"应用分组名称无效：{app.FileName}", out error);
+            }
+
             if (!IsValidSha256(app.Sha256))
                 return Fail($"应用哈希格式无效：{app.FileName}", out error);
 

@@ -286,6 +286,7 @@ var policySource = new AppLockConfig
             DisplayName = "策略应用",
             FileName = "policy.exe",
             ExecutablePath = @"C:\Policy\policy.exe",
+            Group = "开发组",
             Sha256 = new string('A', 64)
         }
     },
@@ -315,6 +316,8 @@ Check("策略合并保留本机应用", policyTarget.ProtectedApps.Any(a => a.Fi
 Check("策略合并加入策略应用", policyTarget.ProtectedApps.Any(a => a.FileName == "policy.exe"));
 Check("策略合并保留密码字段", policyTarget.PasswordHash == "existing-secret");
 Check("策略强制覆盖数值设置", policyTarget.TempUnlockMinutes == 25);
+Check("策略包保留应用分组",
+    policyTarget.ProtectedApps.Single(a => a.FileName == "policy.exe").Group == "开发组");
 
 var replaceTarget = new AppLockConfig
 {
@@ -338,6 +341,10 @@ Check("超范围设置会被拒绝", !invalidSettingsPolicy.TryValidate(out _));
 var invalidAppPolicy = PolicyPackage.FromConfig(policySource);
 invalidAppPolicy.ProtectedApps[0].FileName = "invalid/name.exe";
 Check("非法应用文件名会被拒绝", !invalidAppPolicy.TryValidate(out _));
+
+var invalidGroupPolicy = PolicyPackage.FromConfig(policySource);
+invalidGroupPolicy.ProtectedApps[0].Group = new string('x', 101);
+Check("过长应用分组会被拒绝", !invalidGroupPolicy.TryValidate(out _));
 
 Console.WriteLine();
 Console.WriteLine($"=== 结果：{passed} 通过，{failed} 失败 ===");

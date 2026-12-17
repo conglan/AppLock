@@ -26,6 +26,9 @@ public sealed class ProtectedApp
     /// <summary>版本信息中的原始文件名，改名后仍可识别。</summary>
     public string? OriginalFileName { get; set; }
 
+    /// <summary>用户自定义分组名称；空字符串表示未分组。</summary>
+    public string Group { get; set; } = string.Empty;
+
     /// <summary>是否启用保护。</summary>
     public bool Enabled { get; set; } = true;
 
@@ -53,6 +56,7 @@ public sealed class ProtectedApp
         Sha256 = Sha256,
         Publisher = Publisher,
         OriginalFileName = OriginalFileName,
+        Group = Group,
         Enabled = Enabled,
         ScheduleMode = ScheduleMode,
         AllowedWindows = AllowedWindows?.Select(w => w.Clone()).ToList() ?? new List<TimeWindow>(),

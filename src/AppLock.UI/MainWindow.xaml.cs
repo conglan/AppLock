@@ -23,6 +23,9 @@ namespace AppLock.UI;
 
 public partial class MainWindow
 {
+    private const string AllGroupsFilter = "全部分组";
+    private const string UngroupedFilter = "未分组";
+
     private AppLockConfig _config = new();
     private readonly ObservableCollection<ProtectedApp> _apps = new();
 
@@ -52,6 +55,9 @@ public partial class MainWindow
 
     /// <summary>代码回填界面时抑制自动保存事件。</summary>
     private bool _suppressAutoSave;
+
+    /// <summary>代码重建分组筛选列表时抑制 SelectionChanged。</summary>
+    private bool _suppressGroupFilter;
 
     /// <summary>
     /// 窗口已隐藏到托盘、界面资源已释放。
@@ -357,6 +363,7 @@ public partial class MainWindow
         UpdateScheduleSummary();
 
         RefreshTrustedParents();
+        RefreshGroupFilter();
 
         PasswordStatusText.Text = _config.PasswordConfigured ? "已设置密码" : "尚未设置密码，请先设置";
 
@@ -508,12 +515,16 @@ public partial class MainWindow
 
     private void RefreshApps()
     {
+        string selectedGroup = GroupFilterCombo.SelectedItem as string ?? AllGroupsFilter;
         _apps.Clear();
         foreach (var app in _config.ProtectedApps)
         {
-            // 运行时填充图标（不持久化）
-            app.IconSource = LoadIcon(app.ExecutablePath);
-            _apps.Add(app);
+            if (MatchesGroupFilter(app, selectedGroup))
+            {
+                // 运行时填充图标（不持久化）
+                app.IconSource = LoadIcon(app.ExecutablePath);
+                _apps.Add(app);
+            }
         }
 
         EmptyAppsHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -521,6 +532,86 @@ public partial class MainWindow
 
         // 项数变化可能引起滚动条出现/消失，重新对齐表头
         Dispatcher.BeginInvoke(UpdateAppsHeaderMargin, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private static bool MatchesGroupFilter(ProtectedApp app, string filter)
+    {
+        if (filter == AllGroupsFilter) return true;
+
+        string group = (app.Group ?? string.Empty).Trim();
+        return filter == UngroupedFilter
+            ? group.Length == 0
+            : group.Equals(filter, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void RefreshGroupFilter()
+    {
+        string? previous = GroupFilterCombo.SelectedItem as string;
+        var groups = (_config.ProtectedApps ?? new List<ProtectedApp>())
+            .Select(a => (a.Group ?? string.Empty).Trim())
+            .Where(g => g.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => g, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+
+        bool hasUngrouped = (_config.ProtectedApps ?? new List<ProtectedApp>())
+            .Any(a => string.IsNullOrWhiteSpace(a.Group));
+
+        var items = new List<string> { AllGroupsFilter };
+        if (hasUngrouped) items.Add(UngroupedFilter);
+        items.AddRange(groups.Select(g => g));
+
+        _suppressGroupFilter = true;
+        try
+        {
+            GroupFilterCombo.ItemsSource = items;
+            GroupFilterCombo.SelectedItem =
+                previous != null && items.Contains(previous, StringComparer.OrdinalIgnoreCase)
+                    ? previous
+                    : AllGroupsFilter;
+        }
+        finally
+        {
+            _suppressGroupFilter = false;
+        }
+    }
+
+    private void GroupFilter_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressGroupFilter) return;
+        RefreshApps();
+    }
+
+    private async void SetGroup_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = AppsListView.SelectedItems
+            .Cast<ProtectedApp>()
+            .ToList();
+
+        if (selected.Count == 0)
+        {
+            MessageBox.Show("请先在列表中选择一个或多个应用。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
+        var groups = selected
+            .Select(a => (a.Group ?? string.Empty).Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        string initial = groups.Count == 1 ? groups[0] : string.Empty;
+
+        var dialog = new Views.GroupEditorWindow(initial) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+
+        foreach (var app in selected)
+            app.Group = dialog.GroupName;
+
+        RefreshGroupFilter();
+        RefreshApps();
+        await PushConfigAsync();
     }
 
     /// <summary>
@@ -578,6 +669,9 @@ public partial class MainWindow
             try
             {
                 var app = AppMetadataReader.Read(path);
+                string selectedGroup = GroupFilterCombo.SelectedItem as string ?? AllGroupsFilter;
+                if (selectedGroup != AllGroupsFilter && selectedGroup != UngroupedFilter)
+                    app.Group = selectedGroup;
 
                 // 去重：同文件名 + 同发布者视为重复
                 bool exists = _config.ProtectedApps.Any(a =>
@@ -1028,6 +1122,7 @@ public partial class MainWindow
                 .Select(w => w.Clone())
                 .ToList();
 
+            RefreshGroupFilter();
             RefreshApps();
             RefreshTrustedParents();
             UpdateScheduleSummary();
