@@ -1,4 +1,5 @@
 ﻿using System.IO;
+using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Threading;
 using AppLock.Core.Ipc;
@@ -15,6 +16,8 @@ public partial class App : Application
 
     /// <summary>密码框串行化信号量：同一时刻只允许一个密码框（安全桌面不可并发）。</summary>
     private readonly SemaphoreSlim _promptGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, byte> _pendingPromptKeys =
+        new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>是否正在退出（用于让主窗口的 Closing 拦截放行）。</summary>
     public static bool IsExiting { get; private set; }
@@ -251,36 +254,39 @@ public partial class App : Application
         // 安全桌面 ShowDialog 会长时间阻塞 UI 线程，若用 Invoke 会卡住监听循环。
         Dispatcher.BeginInvoke(new Action(async () =>
         {
-            // 串行化：多个应用同时触发时，若并发弹出多个密码框，
-            // 安全桌面模式下会创建多个安全桌面互相冲突（黑屏/卡死）。
-            // 用信号量保证同一时刻只有一个密码框。
-            if (!await _promptGate.WaitAsync(0))
-            {
-                // 已有密码框在显示，忽略本次触发（服务端会因 _activePrompts 杀掉重复进程）
+            if (!_pendingPromptKeys.TryAdd(e.AppKey, 0))
                 return;
-            }
 
             try
             {
-                // 关键：必须通过 IPC 读配置。
-                // UI 是普通权限，ConfigStore.Load() 读 ProgramData 会被 ACL 拒绝，
-                // 静默返回默认值（UseSecureDesktop=false），导致安全桌面功能整体失效。
-                bool useSecureDesktop = await ReadUseSecureDesktopAsync();
-
-                if (useSecureDesktop)
+                // 串行化：多个应用同时触发时排队，不能静默丢弃后来者。
+                await _promptGate.WaitAsync();
+                try
                 {
-                    // 在独立安全桌面上显示密码框，阻断截图与输入模拟
-                    using var host = new Native.SecureDesktopHost();
-                    host.ShowDialog(() => new Views.PasswordPromptWindow(e.AppKey, e.TargetPath));
+                    // 关键：必须通过 IPC 读配置。
+                    // UI 是普通权限，ConfigStore.Load() 读 ProgramData 会被 ACL 拒绝，
+                    // 静默返回默认值（UseSecureDesktop=false），导致安全桌面功能整体失效。
+                    bool useSecureDesktop = await ReadUseSecureDesktopAsync();
+
+                    if (useSecureDesktop)
+                    {
+                        // 在独立安全桌面上显示密码框，阻断截图与输入模拟
+                        using var host = new Native.SecureDesktopHost();
+                        host.ShowDialog(() => new Views.PasswordPromptWindow(e.AppKey, e.TargetPath));
+                    }
+                    else
+                    {
+                        var prompt = new Views.PasswordPromptWindow(e.AppKey, e.TargetPath);
+                        bool? ok = prompt.ShowDialog();
+
+                        // 非安全桌面模式下，由这里负责请求服务启动目标应用
+                        if (ok == true && prompt.PendingLaunch)
+                            await prompt.LaunchTargetPublicAsync();
+                    }
                 }
-                else
+                finally
                 {
-                    var prompt = new Views.PasswordPromptWindow(e.AppKey, e.TargetPath);
-                    bool? ok = prompt.ShowDialog();
-
-                    // 非安全桌面模式下，由这里负责请求服务启动目标应用
-                    if (ok == true && prompt.PendingLaunch)
-                        await prompt.LaunchTargetPublicAsync();
+                    _promptGate.Release();
                 }
             }
             catch (Exception ex)
@@ -291,7 +297,7 @@ public partial class App : Application
             }
             finally
             {
-                _promptGate.Release();
+                _pendingPromptKeys.TryRemove(e.AppKey, out _);
             }
         }));
     }

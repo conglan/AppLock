@@ -24,10 +24,16 @@ public static class IpcCommands
 
     /// <summary>
     /// 校验主密码（不产生解锁状态）：VERIFY_PASSWORD|base64(password)
-    /// 用于「退出 UI」「关闭保护」等敏感操作前的身份确认。
+    /// 用于退出 UI 等敏感操作前的身份确认。
     /// 响应：SUCCESS / INVALID / LOCKED_OUT|秒数
     /// </summary>
     public const string VerifyPassword = "VERIFY_PASSWORD";
+
+    /// <summary>
+    /// 验证主密码并签发设置修改令牌：AUTHORIZE_SETTINGS|base64(password)
+    /// 响应：SUCCESS|token / INVALID / LOCKED_OUT|秒数
+    /// </summary>
+    public const string AuthorizeSettings = "AUTHORIZE_SETTINGS";
 
     /// <summary>Manager 更新配置：UPDATE_CONFIG|json</summary>
     public const string UpdateConfig = "UPDATE_CONFIG";
@@ -49,7 +55,7 @@ public static class IpcCommands
     public const string SetPassword = "SET_PASSWORD";
 
     /// <summary>
-    /// 设置卸载密码：SET_UNINSTALL_PASSWORD|base64(newHash)|base64(oldPasswordForVerify)
+    /// 设置卸载密码：SET_UNINSTALL_PASSWORD|settingsToken|base64(newHash)|base64(oldPasswordForVerify)
     /// </summary>
     public const string SetUninstallPassword = "SET_UNINSTALL_PASSWORD";
 
@@ -64,13 +70,13 @@ public static class IpcCommands
     public const string RequestPrompt = "REQUEST_PROMPT";
 
     /// <summary>
-    /// 启用/禁用 IFEO：SET_IFEO|1或0
+    /// 启用/禁用 IFEO：SET_IFEO|token|1或0
     /// IFEO 需写 HKLM，必须由服务（SYSTEM）执行，UI 无权限。
     /// </summary>
     public const string SetIfeo = "SET_IFEO";
 
     /// <summary>
-    /// 卸载服务：UNINSTALL_SERVICE|base64(卸载密码)
+    /// 卸载服务：UNINSTALL_SERVICE|settingsToken|base64(卸载密码)
     /// 卸载密码由服务端校验，UI 无权限直接 sc delete。
     /// </summary>
     public const string UninstallService = "UNINSTALL_SERVICE";
@@ -99,6 +105,7 @@ public static class IpcResponses
     public const string Success = "SUCCESS";
     public const string Invalid = "INVALID";
     public const string LockedOut = "LOCKED_OUT";
+    public const string Unauthorized = "UNAUTHORIZED";
     public const string Error = "ERROR";
 
     /// <summary>已触发弹窗，调用方应退出等待（用于 IFEO 避免递归）。</summary>

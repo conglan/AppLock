@@ -1,8 +1,8 @@
 namespace AppLock.Core.Models;
 
 /// <summary>
-/// 全局配置。持久化到 ProgramData\AppLock\config.json，
-/// 并附带 HMAC-SHA256 签名（config.sig）防篡改。
+/// 全局配置。权威数据保存在 ProgramData\AppLock\config.state 签名信封中，
+/// 并生成 config.json / config.sig 兼容镜像。
 /// </summary>
 public sealed class AppLockConfig
 {

@@ -25,24 +25,24 @@ internal static class PipeClientValidator
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
     /// <summary>
-    /// 校验管道客户端。返回 (是否可信, 客户端 exe 路径, 客户端会话 ID)。
+    /// 校验管道客户端。返回 (是否可信, 客户端 exe 路径, 客户端会话 ID, 客户端 PID)。
     /// </summary>
-    public static (bool Trusted, string ExePath, string SessionId) Validate(IntPtr pipeHandle)
+    public static (bool Trusted, string ExePath, string SessionId, uint ProcessId) Validate(IntPtr pipeHandle)
     {
         try
         {
             if (!GetNamedPipeClientProcessId(pipeHandle, out uint pid))
-                return (false, string.Empty, string.Empty);
+                return (false, string.Empty, string.Empty, 0);
 
             string exePath = GetProcessImagePath(pid);
             string sessionId = GetProcessSessionId(pid);
 
             if (string.IsNullOrEmpty(exePath))
-                return (false, string.Empty, sessionId);
+                return (false, string.Empty, sessionId, pid);
 
             // 1. 必须位于受信任安装目录
             if (!IsInTrustedDirectory(exePath))
-                return (false, exePath, sessionId);
+                return (false, exePath, sessionId, pid);
 
             // 2. 文件名必须是我们的组件
             string fileName = Path.GetFileName(exePath);
@@ -52,11 +52,11 @@ internal static class PipeClientValidator
                        || (IsDevModeEnabled() && fileName.StartsWith("AppLock.", StringComparison.OrdinalIgnoreCase)
                            && fileName.EndsWith("Test.exe", StringComparison.OrdinalIgnoreCase));
 
-            return (nameOk, exePath, sessionId);
+            return (nameOk, exePath, sessionId, pid);
         }
         catch
         {
-            return (false, string.Empty, string.Empty);
+            return (false, string.Empty, string.Empty, 0);
         }
     }
 

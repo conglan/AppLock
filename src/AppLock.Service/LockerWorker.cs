@@ -25,16 +25,18 @@ namespace AppLock.Service;
 /// </summary>
 public sealed class LockerWorker : BackgroundService
 {
+    private sealed record ApprovedProcess(long StartTicks, string AppKey);
+
     private readonly ILogger<LockerWorker> _logger;
 
     // 临时解锁缓存：appKey -> 过期时间
     private readonly ConcurrentDictionary<string, DateTimeOffset> _unlockCache = new(StringComparer.OrdinalIgnoreCase);
 
-    // 已放行的 PID（含子进程继承）
-    private readonly ConcurrentDictionary<int, string> _approvedPids = new();
+    // 已放行的进程（PID + 启动时间，避免 PID 复用误继承）
+    private readonly ConcurrentDictionary<int, ApprovedProcess> _approvedPids = new();
 
-    // 已检查过的 PID（避免重复扫描）
-    private readonly ConcurrentDictionary<int, byte> _scannedPids = new();
+    // 已检查过的进程（PID + 启动时间，避免 PID 复用导致漏扫）
+    private readonly ConcurrentDictionary<int, long> _scannedPids = new();
 
     // 正在等待密码输入的 appKey -> 提示过期时间
     private readonly ConcurrentDictionary<string, DateTimeOffset> _activePrompts = new(StringComparer.OrdinalIgnoreCase);
@@ -43,6 +45,7 @@ public sealed class LockerWorker : BackgroundService
 
     // 失败锁定策略。配置变更时重建（见 ReloadConfig）
     private volatile AttemptThrottle _throttle = new();
+    private readonly SettingsAuthorizationStore _settingsAuth = new();
 
     private volatile AppLockConfig _config = new();
     private FileSystemWatcher? _configWatcher;
@@ -62,7 +65,9 @@ public sealed class LockerWorker : BackgroundService
     {
         _logger.LogInformation("AppLock 服务启动。");
 
-        ConfigStore.EnforceAcls();
+        string? aclError = ConfigStore.EnforceAcls();
+        if (aclError != null)
+            _logger.LogWarning("配置目录 ACL 加固失败：{Error}", aclError);
         ReloadConfig();
         SetupConfigWatcher();
 
@@ -174,7 +179,7 @@ public sealed class LockerWorker : BackgroundService
         try
         {
             Directory.CreateDirectory(ConfigStore.DataDirectory);
-            _configWatcher = new FileSystemWatcher(ConfigStore.DataDirectory, "config.json")
+            _configWatcher = new FileSystemWatcher(ConfigStore.DataDirectory, Path.GetFileName(ConfigStore.StatePath))
             {
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
                 EnableRaisingEvents = true
@@ -210,6 +215,7 @@ public sealed class LockerWorker : BackgroundService
     {
         _unlockCache.Clear();
         _activePrompts.Clear();
+        _settingsAuth.RevokeAll();
     }
 
     // ───────────────────────── 会话锁定监听 ─────────────────────────
@@ -265,14 +271,27 @@ public sealed class LockerWorker : BackgroundService
                     try
                     {
                         currentPids.Add(p.Id);
+                        long processStartTicks = GetProcessStartTicks(p);
 
-                        if (_scannedPids.ContainsKey(p.Id) || _approvedPids.ContainsKey(p.Id))
-                            continue;
+                        if (processStartTicks > 0)
+                        {
+                            if (_scannedPids.TryGetValue(p.Id, out long scannedTicks) &&
+                                scannedTicks == processStartTicks)
+                                continue;
+
+                            if (_approvedPids.TryGetValue(p.Id, out var approved) &&
+                                approved.StartTicks == processStartTicks)
+                                continue;
+
+                            _scannedPids.TryRemove(p.Id, out _);
+                            _approvedPids.TryRemove(p.Id, out _);
+                        }
 
                         // Session 0 为系统服务，跳过
                         if (p.SessionId == 0)
                         {
-                            _scannedPids.TryAdd(p.Id, 0);
+                            if (processStartTicks > 0)
+                                _scannedPids.TryAdd(p.Id, processStartTicks);
                             continue;
                         }
 
@@ -285,10 +304,14 @@ public sealed class LockerWorker : BackgroundService
                         catch { }
 
                         // 已放行进程的子进程自动放行
-                        if (parentId > 0 && _approvedPids.TryGetValue(parentId, out string? parentKey))
+                        if (parentId > 0 && TryGetApprovedAppKey(parentId, out string? parentKey))
                         {
-                            _approvedPids.TryAdd(p.Id, parentKey);
-                            _scannedPids.TryAdd(p.Id, 0);
+                            if (processStartTicks > 0)
+                            {
+                                _approvedPids.TryAdd(
+                                    p.Id, new ApprovedProcess(processStartTicks, parentKey));
+                                _scannedPids.TryAdd(p.Id, processStartTicks);
+                            }
                             continue;
                         }
 
@@ -297,20 +320,26 @@ public sealed class LockerWorker : BackgroundService
                         // 这样其子进程也能继承放行（例如 svchost 启动的宿主进程再拉起子进程）。
                         if (parentId > 0 && IsTrustedParent(parentId, config))
                         {
-                            _approvedPids.TryAdd(p.Id, "TRUSTED_PARENT");
-                            _scannedPids.TryAdd(p.Id, 0);
+                            if (processStartTicks > 0)
+                            {
+                                _approvedPids.TryAdd(
+                                    p.Id, new ApprovedProcess(processStartTicks, "TRUSTED_PARENT"));
+                                _scannedPids.TryAdd(p.Id, processStartTicks);
+                            }
                             continue;
                         }
 
                         var matched = activeRules.FirstOrDefault(r => AppMetadataReader.Matches(r, procName, filePath));
                         if (matched == null)
                         {
-                            _scannedPids.TryAdd(p.Id, 0);
+                            if (processStartTicks > 0)
+                                _scannedPids.TryAdd(p.Id, processStartTicks);
                             continue;
                         }
 
                         _logger.LogInformation("命中保护规则：{Proc}（PID {Pid}）→ {Rule}", procName, p.Id, matched.DisplayName);
-                        _scannedPids.TryAdd(p.Id, 0);
+                        if (processStartTicks > 0)
+                            _scannedPids.TryAdd(p.Id, processStartTicks);
                         HandleMatchedProcess(p, matched, filePath);
                     }
                     catch
@@ -352,6 +381,7 @@ public sealed class LockerWorker : BackgroundService
         _nextUiGuardCheck = DateTime.UtcNow.AddSeconds(5);
 
         bool running = false;
+        int? activeSessionId = AppLock.Service.Native.UserSessionLauncher.GetActiveConsoleSessionId();
         var processes = Process.GetProcessesByName("AppLock.UI");
         try
         {
@@ -359,7 +389,21 @@ public sealed class LockerWorker : BackgroundService
             {
                 try
                 {
-                    if (!p.HasExited) { running = true; break; }
+                    if (p.HasExited) continue;
+
+                    if (activeSessionId != null && p.SessionId == activeSessionId.Value)
+                    {
+                        running = true;
+                        continue;
+                    }
+
+                    // Session 0 是旧的错误降级进程：用户看不到，还会阻止正确 UI 启动。
+                    if (p.SessionId == 0)
+                    {
+                        _logger.LogWarning(
+                            "发现错误的 Session 0 UI（PID {Pid}），正在清理。", p.Id);
+                        p.Kill(entireProcessTree: false);
+                    }
                 }
                 catch { }
             }
@@ -404,6 +448,45 @@ public sealed class LockerWorker : BackgroundService
     {
         try { return p.MainModule?.FileName; }
         catch { return null; }
+    }
+
+    private static long GetProcessStartTicks(Process p)
+    {
+        try { return p.StartTime.ToUniversalTime().Ticks; }
+        catch { return 0; }
+    }
+
+    private bool TryGetApprovedAppKey(int processId, out string appKey)
+    {
+        appKey = string.Empty;
+        if (!_approvedPids.TryGetValue(processId, out var approved))
+            return false;
+
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            long currentTicks = GetProcessStartTicks(process);
+            if (currentTicks <= 0 || currentTicks != approved.StartTicks)
+            {
+                _approvedPids.TryRemove(processId, out _);
+                return false;
+            }
+
+            appKey = approved.AppKey;
+            return true;
+        }
+        catch
+        {
+            _approvedPids.TryRemove(processId, out _);
+            return false;
+        }
+    }
+
+    private void ApproveProcess(Process process, string appKey)
+    {
+        long startTicks = GetProcessStartTicks(process);
+        if (startTicks > 0)
+            _approvedPids.TryAdd(process.Id, new ApprovedProcess(startTicks, appKey));
     }
 
     /// <summary>
@@ -483,7 +566,7 @@ public sealed class LockerWorker : BackgroundService
         // 已临时解锁
         if (_unlockCache.TryGetValue(appKey, out var expiry) && DateTimeOffset.UtcNow < expiry)
         {
-            _approvedPids.TryAdd(p.Id, appKey);
+            ApproveProcess(p, appKey);
             return;
         }
 
@@ -492,7 +575,7 @@ public sealed class LockerWorker : BackgroundService
             _unlockCache.TryGetValue("*", out var globalExpiry) &&
             DateTimeOffset.UtcNow < globalExpiry)
         {
-            _approvedPids.TryAdd(p.Id, appKey);
+            ApproveProcess(p, appKey);
             return;
         }
 
@@ -501,7 +584,7 @@ public sealed class LockerWorker : BackgroundService
         // 重启该应用后按正常流程拦截。
         if (StartedBeforeRule(p, rule))
         {
-            _approvedPids.TryAdd(p.Id, appKey);
+            ApproveProcess(p, appKey);
             _logger.LogInformation("{App} 已在保护规则添加前运行，本次放行（重启后生效）。", appKey);
             return;
         }
@@ -621,7 +704,8 @@ public sealed class LockerWorker : BackgroundService
                 await server.WaitForConnectionAsync(token);
 
                 // 关键：校验客户端身份
-                var (trusted, exePath, _) = PipeClientValidator.Validate(server.SafePipeHandle.DangerousGetHandle());
+                var (trusted, exePath, sessionId, clientPid) =
+                    PipeClientValidator.Validate(server.SafePipeHandle.DangerousGetHandle());
                 if (!trusted)
                 {
                     _logger.LogWarning("拒绝不可信的管道客户端：{Path}", exePath);
@@ -635,7 +719,7 @@ public sealed class LockerWorker : BackgroundService
                 // 否则下一轮迭代会提前 Dispose，导致客户端收到 Pipe is broken。
                 var ownedServer = server;
                 server = null;
-                _ = Task.Run(() => HandleCommandAsync(ownedServer), token);
+                _ = Task.Run(() => HandleCommandAsync(ownedServer, clientPid, sessionId), token);
             }
             catch (OperationCanceledException)
             {
@@ -651,7 +735,8 @@ public sealed class LockerWorker : BackgroundService
         }
     }
 
-    private async Task HandleCommandAsync(NamedPipeServerStream server)
+    private async Task HandleCommandAsync(
+        NamedPipeServerStream server, uint clientPid, string clientSessionId)
     {
         try
         {
@@ -681,8 +766,13 @@ public sealed class LockerWorker : BackgroundService
 
                     case IpcCommands.VerifyPassword:
                         // 仅校验密码，不写入解锁缓存。
-                        // 用于「退出 UI」「关闭保护」等敏感操作前的身份确认。
+                        // 用于退出 UI 等敏感操作前的身份确认。
                         await HandleVerifyPasswordAsync(writer, args);
+                        break;
+
+                    case IpcCommands.AuthorizeSettings:
+                        await HandleAuthorizeSettingsAsync(
+                            writer, args, clientPid, clientSessionId);
                         break;
 
                     case IpcCommands.GetConfig:
@@ -727,11 +817,13 @@ public sealed class LockerWorker : BackgroundService
                         break;
 
                     case IpcCommands.SetPassword:
-                        await HandleSetPasswordAsync(writer, args, isUninstall: false);
+                        await HandleSetPasswordAsync(
+                            writer, args, isUninstall: false, clientPid, clientSessionId);
                         break;
 
                     case IpcCommands.SetUninstallPassword:
-                        await HandleSetPasswordAsync(writer, args, isUninstall: true);
+                        await HandleSetPasswordAsync(
+                            writer, args, isUninstall: true, clientPid, clientSessionId);
                         break;
 
                     case IpcCommands.SetExitPassword:
@@ -740,12 +832,13 @@ public sealed class LockerWorker : BackgroundService
 
                     case IpcCommands.SetIfeo:
                         // IFEO 需写 HKLM，必须由服务（SYSTEM）执行
-                        await HandleSetIfeoAsync(writer, args);
+                        await HandleSetIfeoAsync(writer, args, clientPid, clientSessionId);
                         break;
 
                     case IpcCommands.UninstallService:
                         // 卸载密码由服务端校验
-                        await HandleUninstallServiceAsync(writer, args);
+                        await HandleUninstallServiceAsync(
+                            writer, args, clientPid, clientSessionId);
                         break;
 
                     case IpcCommands.LaunchTarget:
@@ -868,7 +961,7 @@ public sealed class LockerWorker : BackgroundService
 
     /// <summary>
     /// 仅校验主密码，不产生解锁状态。
-    /// 用于「退出 UI」「关闭保护」等敏感操作前的身份确认。
+    /// 用于退出 UI 等敏感操作前的身份确认。
     /// args[0] = base64(密码明文)
     /// 响应：SUCCESS / INVALID / LOCKED_OUT|秒数 / ERROR
     /// </summary>
@@ -928,6 +1021,66 @@ public sealed class LockerWorker : BackgroundService
         await writer.WriteLineAsync(IpcResponses.Success);
     }
 
+    /// <summary>验证主密码并签发绑定到当前 UI 进程的设置修改令牌。</summary>
+    private async Task HandleAuthorizeSettingsAsync(
+        StreamWriter writer, string[] args, uint clientPid, string clientSessionId)
+    {
+        if (args.Length < 1)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
+        string password = IpcMessage.DecodePassword(args[0]);
+        var config = _config;
+        var throttle = _throttle;
+
+        if (throttle.IsLockedOut)
+        {
+            int remaining = throttle.RemainingLockoutSeconds;
+            await writer.WriteLineAsync($"{IpcResponses.LockedOut}|{remaining}");
+            return;
+        }
+
+        // 未设置主密码时保护本身尚未生效，允许修改设置。
+        if (!config.HasPassword)
+        {
+            await writer.WriteLineAsync(
+                $"{IpcResponses.Success}|{_settingsAuth.Issue(clientPid, clientSessionId)}");
+            return;
+        }
+
+        if (!PasswordHasher.Verify(password, config.PasswordHash))
+        {
+            int lockout = throttle.RecordFailure();
+            int failedCount = throttle.FailedCount;
+
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("SETTINGS_AUTH_DENIED", "-", $"设置授权失败，连续 {failedCount} 次");
+
+            await writer.WriteLineAsync(lockout > 0
+                ? $"{IpcResponses.LockedOut}|{lockout}"
+                : IpcResponses.Invalid);
+            return;
+        }
+
+        throttle.RecordSuccess();
+        string token = _settingsAuth.Issue(clientPid, clientSessionId);
+
+        if (config.AuditLoggingEnabled)
+            AuditLog.Write("SETTINGS_AUTH", "-", "设置修改授权成功");
+
+        await writer.WriteLineAsync($"{IpcResponses.Success}|{token}");
+    }
+
+    private bool IsSettingsAuthorized(
+        string? token, uint clientPid, string clientSessionId)
+    {
+        // 首次设置密码前没有可保护的凭据，此时允许 UI 完成初始化。
+        if (!_config.HasPassword) return true;
+        return _settingsAuth.Validate(token, clientPid, clientSessionId);
+    }
+
     /// <summary>判断应用是否处于解锁状态（含全局解锁）。</summary>
     private bool IsUnlocked(string appKey)
     {
@@ -947,8 +1100,27 @@ public sealed class LockerWorker : BackgroundService
     /// 设置主密码或卸载密码。
     /// args[0] = base64(新哈希)，args[1] = base64(旧密码明文，用于验证；首次设置时为空)
     /// </summary>
-    private async Task HandleSetPasswordAsync(StreamWriter writer, string[] args, bool isUninstall)
+    private async Task HandleSetPasswordAsync(
+        StreamWriter writer, string[] args, bool isUninstall,
+        uint clientPid, string clientSessionId)
     {
+        if (isUninstall)
+        {
+            if (args.Length < 3)
+            {
+                await writer.WriteLineAsync(IpcResponses.Error);
+                return;
+            }
+
+            if (!IsSettingsAuthorized(args[0], clientPid, clientSessionId))
+            {
+                await writer.WriteLineAsync(IpcResponses.Unauthorized);
+                return;
+            }
+
+            args = args[1..];
+        }
+
         if (args.Length < 1)
         {
             await writer.WriteLineAsync(IpcResponses.Error);
@@ -1009,7 +1181,11 @@ public sealed class LockerWorker : BackgroundService
         _config = updated;
 
         // 主密码变更后解锁状态失效（需要重新验证）；已运行的应用不受影响
-        if (!isUninstall) ClearUnlockState();
+        if (!isUninstall)
+        {
+            ClearUnlockState();
+            _settingsAuth.RevokeAll();
+        }
 
         _logger.LogInformation("{Kind}密码已更新。", isUninstall ? "卸载" : "主");
         if (updated.AuditLoggingEnabled)
@@ -1072,17 +1248,25 @@ public sealed class LockerWorker : BackgroundService
     /// <summary>
     /// 启用/禁用 IFEO 预启动拦截。
     /// IFEO 需写 HKLM，UI（普通权限）无权限，必须由服务（SYSTEM）执行。
-    /// args[0] = "1" 启用 / "0" 禁用
+    /// args[0] = settings token，args[1] = "1" 启用 / "0" 禁用
     /// </summary>
-    private async Task HandleSetIfeoAsync(StreamWriter writer, string[] args)
+    private async Task HandleSetIfeoAsync(
+        StreamWriter writer, string[] args, uint clientPid, string clientSessionId)
     {
-        if (args.Length < 1)
+        if (args.Length < 2)
         {
             await writer.WriteLineAsync(IpcResponses.Error);
             return;
         }
 
-        bool enable = args[0] == "1";
+        if (!IsSettingsAuthorized(args[0], clientPid, clientSessionId))
+        {
+            _logger.LogWarning("拒绝未授权的 IFEO 配置请求。");
+            await writer.WriteLineAsync(IpcResponses.Unauthorized);
+            return;
+        }
+
+        bool enable = args[1] == "1";
         var config = _config;
 
         // Launcher 路径：优先服务同目录，其次 Program Files
@@ -1151,16 +1335,32 @@ public sealed class LockerWorker : BackgroundService
 
     /// <summary>
     /// 卸载服务。卸载密码由服务端校验（UI 无权限直接 sc delete）。
-    /// args[0] = base64(卸载密码明文)
+    /// args[0] = settings token，args[1] = base64(卸载密码明文)
     /// </summary>
-    private async Task HandleUninstallServiceAsync(StreamWriter writer, string[] args)
+    private async Task HandleUninstallServiceAsync(
+        StreamWriter writer, string[] args, uint clientPid, string clientSessionId)
     {
+        if (args.Length < 2)
+        {
+            await writer.WriteLineAsync(IpcResponses.Error);
+            return;
+        }
+
         var config = _config;
+
+        if (!IsSettingsAuthorized(args[0], clientPid, clientSessionId))
+        {
+            _logger.LogWarning("卸载请求被拒绝：设置授权无效。");
+            if (config.AuditLoggingEnabled)
+                AuditLog.Write("UNINSTALL_DENIED", "-", "设置授权无效");
+            await writer.WriteLineAsync(IpcResponses.Unauthorized);
+            return;
+        }
 
         // 若设置了卸载密码，必须验证
         if (config.HasUninstallPassword)
         {
-            string password = args.Length >= 1 ? IpcMessage.DecodePassword(args[0]) : string.Empty;
+            string password = IpcMessage.DecodePassword(args[1]);
 
             if (!PasswordHasher.Verify(password, config.UninstallPasswordHash))
             {
@@ -1172,9 +1372,9 @@ public sealed class LockerWorker : BackgroundService
             }
         }
 
-        _logger.LogInformation("卸载密码校验通过，准备卸载服务。");
+        _logger.LogInformation("卸载校验通过，准备卸载服务。");
         if (config.AuditLoggingEnabled)
-            AuditLog.Write("UNINSTALL_APPROVED", "-", "卸载密码校验通过");
+            AuditLog.Write("UNINSTALL_APPROVED", "-", "卸载校验通过");
 
         await writer.WriteLineAsync(IpcResponses.Success);
 
@@ -1418,7 +1618,8 @@ public sealed class LockerWorker : BackgroundService
 
                 await server.WaitForConnectionAsync(token);
 
-                var (trusted, exePath, _) = PipeClientValidator.Validate(server.SafePipeHandle.DangerousGetHandle());
+                var (trusted, exePath, sessionId, clientPid) =
+                    PipeClientValidator.Validate(server.SafePipeHandle.DangerousGetHandle());
                 if (!trusted)
                 {
                     _logger.LogWarning("拒绝不可信的配置客户端：{Path}", exePath);
@@ -1429,7 +1630,8 @@ public sealed class LockerWorker : BackgroundService
                 // 所有权转移给处理任务，避免循环内 using 提前释放
                 var ownedServer = server;
                 server = null;
-                _ = Task.Run(() => HandleConfigUpdateAsync(ownedServer), token);
+                _ = Task.Run(() => HandleConfigUpdateAsync(
+                    ownedServer, clientPid, sessionId), token);
             }
             catch (OperationCanceledException)
             {
@@ -1445,7 +1647,8 @@ public sealed class LockerWorker : BackgroundService
         }
     }
 
-    private async Task HandleConfigUpdateAsync(NamedPipeServerStream server)
+    private async Task HandleConfigUpdateAsync(
+        NamedPipeServerStream server, uint clientPid, string clientSessionId)
     {
         try
         {
@@ -1457,13 +1660,22 @@ public sealed class LockerWorker : BackgroundService
                 if (string.IsNullOrEmpty(raw)) return;
 
                 var (command, args) = IpcMessage.Decode(raw);
-                if (command != IpcCommands.UpdateConfig || args.Length < 1)
+                if (command != IpcCommands.UpdateConfig || args.Length < 2)
                 {
                     await writer.WriteLineAsync(IpcResponses.Error);
                     return;
                 }
 
-                string json = string.Join('|', args);
+                if (!IsSettingsAuthorized(args[0], clientPid, clientSessionId))
+                {
+                    _logger.LogWarning("拒绝未授权的配置更新请求。");
+                    if (_config.AuditLoggingEnabled)
+                        AuditLog.Write("CONFIG_UPDATE_DENIED", "-", "设置授权无效");
+                    await writer.WriteLineAsync(IpcResponses.Unauthorized);
+                    return;
+                }
+
+                string json = string.Join('|', args.Skip(1));
                 var newConfig = JsonSerializer.Deserialize<AppLockConfig>(json, ConfigStore.JsonOptions);
 
                 if (newConfig == null)

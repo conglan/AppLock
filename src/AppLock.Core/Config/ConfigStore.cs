@@ -12,12 +12,13 @@ namespace AppLock.Core.Config;
 /// <summary>
 /// 配置读写。负责：
 /// 1. ProgramData\AppLock 目录 ACL（仅 SYSTEM + Administrators）
-/// 2. config.json 的 HMAC 签名与校验
+/// 2. config.state 单文件签名信封的 HMAC 校验
 /// 3. 签名密钥的 DPAPI 机器级保护
 /// </summary>
 public static class ConfigStore
 {
     private const string FolderName = "AppLock";
+    private const string StateFileName = "config.state";
     private const string ConfigFileName = "config.json";
     private const string SignatureFileName = "config.sig";
     private const string KeyFileName = "config.key";
@@ -50,15 +51,16 @@ public static class ConfigStore
 
     public static string ConfigPath => Path.Combine(DataDirectory, ConfigFileName);
     public static string SignaturePath => Path.Combine(DataDirectory, SignatureFileName);
+    public static string StatePath => Path.Combine(DataDirectory, StateFileName);
     public static string KeyPath => Path.Combine(DataDirectory, KeyFileName);
 
     /// <summary>
     /// 收紧目录与文件 ACL：仅 SYSTEM 与 Administrators 可访问，禁用继承。
     /// 非管理员调用时静默跳过（无法修改 ACL）。
     /// </summary>
-    public static void EnforceAcls()
+    public static string? EnforceAcls()
     {
-        if (!IsElevated()) return;
+        if (!IsElevated()) return null;
 
         try
         {
@@ -80,7 +82,7 @@ public static class ConfigStore
                 PropagationFlags.None, AccessControlType.Allow));
             dirInfo.SetAccessControl(dirSecurity);
 
-            foreach (string file in new[] { ConfigPath, SignaturePath, KeyPath })
+            foreach (string file in new[] { StatePath, ConfigPath, SignaturePath, KeyPath })
             {
                 if (!File.Exists(file)) continue;
                 var fileInfo = new FileInfo(file);
@@ -90,10 +92,13 @@ public static class ConfigStore
                 fileSecurity.AddAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl, AccessControlType.Allow));
                 fileInfo.SetAccessControl(fileSecurity);
             }
+
+            return null;
         }
-        catch
+        catch (Exception ex)
         {
             // ACL 设置失败不应阻断服务启动
+            return ex.Message;
         }
     }
 
@@ -116,18 +121,38 @@ public static class ConfigStore
 
         try
         {
-            if (!File.Exists(ConfigPath))
-                return ConfigLoadResult.Missing;
+            string json;
+            string signature;
 
-            string json = File.ReadAllText(ConfigPath);
+            if (File.Exists(StatePath))
+            {
+                var envelope = JsonSerializer.Deserialize<ConfigEnvelope>(
+                    File.ReadAllText(StatePath), JsonOptions);
+
+                if (envelope == null ||
+                    envelope.Version != 1 ||
+                    string.IsNullOrEmpty(envelope.Payload) ||
+                    string.IsNullOrEmpty(envelope.Signature))
+                    return ConfigLoadResult.Invalid;
+
+                json = envelope.Payload;
+                signature = envelope.Signature;
+            }
+            else
+            {
+                // 兼容旧版本：首次升级后仍可读取 config.json + config.sig。
+                if (!File.Exists(ConfigPath))
+                    return ConfigLoadResult.Missing;
+
+                json = File.ReadAllText(ConfigPath);
+                if (!File.Exists(SignaturePath))
+                    return ConfigLoadResult.Invalid;
+
+                signature = File.ReadAllText(SignaturePath).Trim();
+            }
+
             byte[] key = LoadOrCreateKey();
 
-            // 安全要求：签名文件必须存在且有效。
-            // 若签名文件被删除，视为配置被篡改，拒绝加载（防止删签名绕过校验）。
-            if (!File.Exists(SignaturePath))
-                return ConfigLoadResult.Invalid;
-
-            string signature = File.ReadAllText(SignaturePath).Trim();
             if (!ConfigIntegrity.Verify(json, signature, key))
                 return ConfigLoadResult.Invalid;
 
@@ -152,8 +177,8 @@ public static class ConfigStore
     /// 保存配置并写入签名。
     /// 敏感字段（密码哈希）在落盘前用 DPAPI 加密，避免明文可读。
     ///
-    /// 原子性：先写临时文件，再用 File.Replace 原子替换。
-    /// 避免「json 已更新但 sig 未更新」导致下次加载校验失败、配置静默回退默认值。
+    /// 原子性：配置内容和签名写入同一个 config.state，再用 File.Replace 原子替换。
+    /// 同时尽力生成 config.json + config.sig 镜像，供旧脚本和人工排查使用。
     /// </summary>
     public static void Save(AppLockConfig config)
     {
@@ -166,16 +191,31 @@ public static class ConfigStore
         byte[] key = LoadOrCreateKey();
         string signature = ConfigIntegrity.Sign(json, key);
 
-        // 先写签名（临时文件），再写配置（临时文件），最后原子替换
-        string tmpJson = ConfigPath + ".tmp";
-        string tmpSig = SignaturePath + ".tmp";
+        var envelope = new ConfigEnvelope
+        {
+            Version = 1,
+            Payload = json,
+            Signature = signature
+        };
 
-        File.WriteAllText(tmpJson, json);
-        File.WriteAllText(tmpSig, signature);
+        string tmpState = StatePath + ".tmp";
+        File.WriteAllText(tmpState, JsonSerializer.Serialize(envelope, JsonOptions));
+        ReplaceOrMove(tmpState, StatePath);
 
-        // 原子替换：目标存在用 Replace，不存在用 Move
-        ReplaceOrMove(tmpJson, ConfigPath);
-        ReplaceOrMove(tmpSig, SignaturePath);
+        // 兼容镜像不是权威数据，写失败不能影响已经原子提交的 config.state。
+        try
+        {
+            string tmpJson = ConfigPath + ".tmp";
+            string tmpSig = SignaturePath + ".tmp";
+            File.WriteAllText(tmpJson, json);
+            File.WriteAllText(tmpSig, signature);
+            ReplaceOrMove(tmpJson, ConfigPath);
+            ReplaceOrMove(tmpSig, SignaturePath);
+        }
+        catch
+        {
+            // 旧镜像失败不影响新配置。
+        }
 
         EnforceAcls();
     }
@@ -296,6 +336,13 @@ public static class ConfigStore
         {
             return false;
         }
+    }
+
+    private sealed class ConfigEnvelope
+    {
+        public int Version { get; set; }
+        public string Payload { get; set; } = string.Empty;
+        public string Signature { get; set; } = string.Empty;
     }
 }
 

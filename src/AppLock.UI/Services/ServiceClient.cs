@@ -34,8 +34,17 @@ public static class ServiceClient
             token);
     }
 
+    /// <summary>验证主密码并获取设置修改令牌。</summary>
+    public static async Task<string> AuthorizeSettingsAsync(string password, CancellationToken token = default)
+    {
+        return await SendCommandAsync(
+            IpcMessage.Encode(IpcCommands.AuthorizeSettings, IpcMessage.EncodePassword(password)),
+            token);
+    }
+
     /// <summary>推送配置到服务。</summary>
-    public static async Task<string> UpdateConfigAsync(string json, CancellationToken token = default)
+    public static async Task<string> UpdateConfigAsync(
+        string authorizationToken, string json, CancellationToken token = default)
     {
         using var client = new NamedPipeClientStream(".", IpcNames.ConfigPipe, PipeDirection.InOut, PipeOptions.Asynchronous);
         await client.ConnectAsync(3000, token);
@@ -43,7 +52,8 @@ public static class ServiceClient
         using var reader = new StreamReader(client, Encoding.UTF8);
         using var writer = new StreamWriter(client, Encoding.UTF8) { AutoFlush = true };
 
-        await writer.WriteLineAsync(IpcMessage.Encode(IpcCommands.UpdateConfig, json));
+        await writer.WriteLineAsync(IpcMessage.Encode(
+            IpcCommands.UpdateConfig, authorizationToken, json));
         return await reader.ReadLineAsync(token) ?? IpcResponses.Error;
     }
 
@@ -116,10 +126,12 @@ public static class ServiceClient
     }
 
     /// <summary>设置卸载密码。</summary>
-    public static async Task<string> SetUninstallPasswordAsync(string newHash, string oldPassword, CancellationToken token = default)
+    public static async Task<string> SetUninstallPasswordAsync(
+        string authorizationToken, string newHash, string oldPassword, CancellationToken token = default)
     {
         return await SendCommandAsync(
             IpcMessage.Encode(IpcCommands.SetUninstallPassword,
+                authorizationToken,
                 IpcMessage.EncodePassword(newHash),
                 IpcMessage.EncodePassword(oldPassword)),
             token);
@@ -139,18 +151,23 @@ public static class ServiceClient
     }
 
     /// <summary>启用/禁用 IFEO（由服务以 SYSTEM 权限执行）。</summary>
-    public static async Task<string> SetIfeoAsync(bool enable, CancellationToken token = default)
+    public static async Task<string> SetIfeoAsync(
+        bool enable, string authorizationToken, CancellationToken token = default)
     {
         return await SendCommandAsync(
-            IpcMessage.Encode(IpcCommands.SetIfeo, enable ? "1" : "0"),
+            IpcMessage.Encode(IpcCommands.SetIfeo, authorizationToken, enable ? "1" : "0"),
             token);
     }
 
     /// <summary>请求卸载服务（卸载密码由服务端校验）。</summary>
-    public static async Task<string> UninstallServiceAsync(string password, CancellationToken token = default)
+    public static async Task<string> UninstallServiceAsync(
+        string authorizationToken, string password, CancellationToken token = default)
     {
         return await SendCommandAsync(
-            IpcMessage.Encode(IpcCommands.UninstallService, IpcMessage.EncodePassword(password)),
+            IpcMessage.Encode(
+                IpcCommands.UninstallService,
+                authorizationToken,
+                IpcMessage.EncodePassword(password)),
             token);
     }
 

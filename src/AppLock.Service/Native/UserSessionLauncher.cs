@@ -73,15 +73,24 @@ internal static class UserSessionLauncher
     /// </summary>
     public static (bool Success, string Error) Launch(string targetPath, string? arguments = null)
     {
-        int sessionId = WTSGetActiveConsoleSessionId();
-        if (sessionId == unchecked((int)0xFFFFFFFF))
+        int? activeSessionId = GetActiveConsoleSessionId();
+        if (activeSessionId == null)
             return (false, "无法获取活动控制台会话");
+
+        int sessionId = activeSessionId.Value;
+        int currentSessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+
+        if (sessionId == currentSessionId)
+        {
+            // 开发调试时服务本身就在交互会话，直接启动是可见的。
+            return LaunchFallback(targetPath, arguments, "服务已在交互会话，使用直接启动");
+        }
 
         if (!WTSQueryUserToken(sessionId, out IntPtr userToken))
         {
-            // 降级：非 SYSTEM 权限时 WTSQueryUserToken 会失败（需 SE_TCB_NAME）
-            return LaunchFallback(targetPath, arguments,
-                $"WTSQueryUserToken 失败（错误码 {Marshal.GetLastWin32Error()}），已降级");
+            // 绝不能降级到 Session 0：用户看不到窗口，服务还会误判 UI 已运行。
+            return (false,
+                $"WTSQueryUserToken 失败（错误码 {Marshal.GetLastWin32Error()}），拒绝在 Session 0 启动");
         }
 
         IntPtr envBlock = IntPtr.Zero;
@@ -114,8 +123,7 @@ internal static class UserSessionLauncher
             if (!ok)
             {
                 int err = Marshal.GetLastWin32Error();
-                return LaunchFallback(targetPath, arguments,
-                    $"CreateProcessAsUser 失败（错误码 {err}），已降级");
+                return (false, $"CreateProcessAsUser 失败（错误码 {err}）");
             }
 
             CloseHandle(pi.hProcess);
@@ -127,6 +135,13 @@ internal static class UserSessionLauncher
             if (envBlock != IntPtr.Zero) DestroyEnvironmentBlock(envBlock);
             CloseHandle(userToken);
         }
+    }
+
+    /// <summary>返回活动控制台会话 ID；无活动会话时返回 null。</summary>
+    public static int? GetActiveConsoleSessionId()
+    {
+        int sessionId = WTSGetActiveConsoleSessionId();
+        return sessionId == unchecked((int)0xFFFFFFFF) ? null : sessionId;
     }
 
     /// <summary>降级启动：直接 Process.Start（进程运行在服务自身会话）。</summary>
