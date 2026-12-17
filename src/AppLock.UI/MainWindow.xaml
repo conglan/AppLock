@@ -303,6 +303,24 @@
                             </StackPanel>
                         </Border>
 
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <TextBlock Text="策略导入导出" Style="{StaticResource SectionTitle}" />
+                                <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,12"
+                                           Text="导出受保护应用、时段和安全设置。策略包不包含密码，导入时需要重新验证本机密码。" />
+                                <StackPanel Orientation="Horizontal">
+                                    <ui:Button Content="导出策略…" Icon="{ui:SymbolIcon Save24}"
+                                               Appearance="Primary" Margin="0,0,8,0"
+                                               Click="ExportPolicy_Click" />
+                                    <ui:Button Content="导入策略…" Icon="{ui:SymbolIcon FolderOpen24}"
+                                               Appearance="Secondary"
+                                               Click="ImportPolicy_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="PolicyStatusText" Style="{StaticResource HintText}"
+                                           Margin="0,8,0,0" />
+                            </StackPanel>
+                        </Border>
+
                         <TextBlock Style="{StaticResource HintText}" Margin="0,0,0,16"
                                    Text="本页所有设置修改后自动保存并立即生效，无需手动提交。" />
                     </StackPanel>

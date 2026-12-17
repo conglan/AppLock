@@ -43,4 +43,19 @@ public sealed class ProtectedApp
     /// <summary>界面显示用的图标（不持久化，运行时由 UI 层填充）。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public object? IconSource { get; set; }
+
+    public ProtectedApp Clone() => new()
+    {
+        Id = Id,
+        DisplayName = DisplayName,
+        ExecutablePath = ExecutablePath,
+        FileName = FileName,
+        Sha256 = Sha256,
+        Publisher = Publisher,
+        OriginalFileName = OriginalFileName,
+        Enabled = Enabled,
+        ScheduleMode = ScheduleMode,
+        AllowedWindows = AllowedWindows?.Select(w => w.Clone()).ToList() ?? new List<TimeWindow>(),
+        AddedAt = AddedAt
+    };
 }

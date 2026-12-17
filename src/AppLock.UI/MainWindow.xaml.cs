@@ -50,6 +50,9 @@ public partial class MainWindow
     /// <summary>等待中的即时保存（连续改动期间置位，去抖结束后再落盘）。</summary>
     private bool _autoSavePending;
 
+    /// <summary>代码回填界面时抑制自动保存事件。</summary>
+    private bool _suppressAutoSave;
+
     /// <summary>
     /// 窗口已隐藏到托盘、界面资源已释放。
     /// 再次显示时需要重新加载数据（见 OnIsVisibleChanged）。
@@ -316,7 +319,7 @@ public partial class MainWindow
             catch
             {
                 _config = ConfigStore.Load();
-                _configLoaded = true;
+                _configLoaded = false;
             }
         }
         else
@@ -331,6 +334,8 @@ public partial class MainWindow
 
         // 以代码方式同步控件状态时抑制 Changed 事件，
         // 避免加载配置就触发「保存配置」等副作用。
+        bool previousSuppress = _suppressAutoSave;
+        _suppressAutoSave = true;
         _syncingToggles = true;
         try
         {
@@ -345,6 +350,7 @@ public partial class MainWindow
         finally
         {
             _syncingToggles = false;
+            _suppressAutoSave = previousSuppress;
         }
 
         _allowedWindows = _config.AllowedWindows.Select(w => w.Clone()).ToList();
@@ -408,7 +414,7 @@ public partial class MainWindow
     /// 安全前提：配置必须已成功从服务读取（_configLoaded）。
     /// 否则 _config 只是默认值，回写会抹掉磁盘上的真实配置。
     /// </summary>
-    private async Task<bool> PushConfigAsync(bool silent = false)
+    private async Task<bool> PushConfigAsync(bool silent = false, bool collectFromUi = true)
     {
         if (!_configLoaded)
         {
@@ -422,8 +428,16 @@ public partial class MainWindow
             return false;
         }
 
-        // 推送前先把界面上的真实值采集一遍，避免「改了没点保存」的值被旧值覆盖
-        CollectSettingsFromUi();
+        // 推送前先把界面上的真实值采集一遍，避免「改了没点保存」的值被旧值覆盖。
+        // 策略导入已经在候选配置上完成合并，不能再被当前界面旧值覆盖。
+        if (collectFromUi)
+            CollectSettingsFromUi();
+
+        if (!await EnsureSettingsAuthorizedAsync(silent))
+        {
+            await ReloadAfterFailedAuthorizationAsync();
+            return false;
+        }
 
         try
         {
@@ -433,13 +447,48 @@ public partial class MainWindow
                 WriteIndented = false
             };
             string json = JsonSerializer.Serialize(_config, singleLineOptions);
-            string response = await ServiceClient.UpdateConfigAsync(json);
+            string response = await ServiceClient.UpdateConfigAsync(SettingsSession.Token, json);
+
+            if (response == IpcResponses.Unauthorized)
+            {
+                SettingsSession.Clear();
+                if (!await EnsureSettingsAuthorizedAsync(silent: false))
+                {
+                    await ReloadAfterFailedAuthorizationAsync();
+                    return false;
+                }
+
+                response = await ServiceClient.UpdateConfigAsync(SettingsSession.Token, json);
+            }
+
             return response == "SUCCESS";
         }
         catch
         {
             return false;
         }
+    }
+
+    private async Task<bool> EnsureSettingsAuthorizedAsync(bool silent)
+    {
+        if (!_config.PasswordConfigured) return true;
+        return await SettingsSession.EnsureAuthorizedAsync(this);
+    }
+
+    private async Task ReloadAfterFailedAuthorizationAsync()
+    {
+        await LoadConfigAsync(attempts: 1);
+        RefreshApps();
+        RefreshTrustedParents();
+        UpdateScheduleSummary();
+        UpdateStatus();
+    }
+
+    private void SetToggleWithoutEvents(Wpf.Ui.Controls.ToggleSwitch toggle, bool value)
+    {
+        _syncingToggles = true;
+        try { toggle.IsChecked = value; }
+        finally { _syncingToggles = false; }
     }
 
     private void UpdateStatus()
@@ -598,14 +647,14 @@ public partial class MainWindow
     /// <summary>设置页的数字项变更（解锁时长/失败阈值/冷却/扫描间隔）。</summary>
     private void SettingsNumber_Changed(object sender, Wpf.Ui.Controls.NumberBoxValueChangedEventArgs e)
     {
-        if (!IsLoaded || _syncingToggles) return;
+        if (!IsLoaded || _syncingToggles || _suppressAutoSave) return;
         _ = AutoSaveSettingsAsync();
     }
 
     /// <summary>设置页的开关变更（审计日志）。</summary>
     private void SettingsToggle_Changed(object sender, RoutedEventArgs e)
     {
-        if (!IsLoaded || _syncingToggles) return;
+        if (!IsLoaded || _syncingToggles || _suppressAutoSave) return;
         _ = AutoSaveSettingsAsync();
     }
 
@@ -613,11 +662,13 @@ public partial class MainWindow
     /// 设置页即时保存：连续改动（按住数字框微调按钮、快速连续切换开关）
     /// 合并成一次落盘。
     ///
-    /// 400ms 内没有新的改动才真正推送：避免每一下按键都重写 config.json，
+    /// 400ms 内没有新的改动才真正推送：避免每一下按键都重写 config.state，
     /// 从而频繁触服务端热重载与审计日志刷屏。
     /// </summary>
     private async Task AutoSaveSettingsAsync()
     {
+        if (_suppressAutoSave) return;
+
         if (_autoSaveRunning)
         {
             _autoSavePending = true;
@@ -636,7 +687,9 @@ public partial class MainWindow
 
             // silent：不弹框，失败只改状态栏，避免连续修改时被弹窗打断
             if (!await PushConfigAsync(silent: true))
-                StatusText.Text = "保存失败：服务未响应";
+                StatusText.Text = _config.PasswordConfigured && !SettingsSession.IsAuthorized
+                    ? "设置未保存：未通过密码验证"
+                    : "保存失败：服务未响应";
         }
         finally
         {
@@ -807,6 +860,188 @@ public partial class MainWindow
 
         _config.TempUnlockGlobal = !global;
         StatusText.Text = "保存失败：服务未响应";
+    }
+
+    private async void ExportPolicy_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_configLoaded)
+        {
+            MessageBox.Show("请先连接 AppLock 服务并加载配置。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+        CollectSettingsFromUi();
+
+        var dialog = new SaveFileDialog
+        {
+            Title = "导出 AppLock 策略",
+            Filter = "AppLock 策略包 (*.json)|*.json",
+            DefaultExt = ".json",
+            AddExtension = true,
+            FileName = $"AppLock-Policy-{DateTime.Now:yyyyMMdd-HHmm}.json"
+        };
+
+        if (dialog.ShowDialog() != true) return;
+
+        try
+        {
+            var package = PolicyPackage.FromConfig(_config);
+            string json = JsonSerializer.Serialize(package, ConfigStore.JsonOptions);
+            await File.WriteAllTextAsync(dialog.FileName, json, new UTF8Encoding(false));
+            PolicyStatusText.Text =
+                $"已导出 {package.ProtectedApps.Count} 个应用，未包含任何密码。";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"导出策略失败：\n{ex.Message}", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async void ImportPolicy_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_configLoaded)
+        {
+            MessageBox.Show("请先连接 AppLock 服务并加载配置。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
+        var dialog = new OpenFileDialog
+        {
+            Title = "导入 AppLock 策略",
+            Filter = "AppLock 策略包 (*.json)|*.json|所有文件 (*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false
+        };
+
+        if (dialog.ShowDialog() != true) return;
+
+        try
+        {
+            var info = new FileInfo(dialog.FileName);
+            if (info.Length > 5 * 1024 * 1024)
+            {
+                MessageBox.Show("策略文件超过 5 MB，已拒绝导入。", "AppLock",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string json = await File.ReadAllTextAsync(dialog.FileName);
+            var options = new JsonSerializerOptions(ConfigStore.JsonOptions)
+            {
+                PropertyNameCaseInsensitive = true
+            };
+            var package = JsonSerializer.Deserialize<PolicyPackage>(json, options);
+
+            if (package == null)
+            {
+                MessageBox.Show("策略文件为空或格式错误。", "AppLock",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (!package.TryValidate(out string error))
+            {
+                MessageBox.Show($"策略文件无效：\n{error}", "AppLock",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string summary =
+                $"应用：{package.ProtectedApps.Count}\n" +
+                $"全局时段：{package.AllowedWindows.Count}\n" +
+                $"受信任父进程：{package.TrustedParents.Count}\n" +
+                $"保护总开关：{(package.Settings.ProtectionEnabled ? "开启" : "暂停")}\n\n" +
+                "是：合并导入，保留本机中策略包没有的项目。\n" +
+                "否：替换导入，清空本机应用、时段和父进程列表后再导入。\n" +
+                "取消：不修改任何设置。";
+
+            var modeResult = MessageBox.Show(
+                summary, "确认导入策略", MessageBoxButton.YesNoCancel,
+                MessageBoxImage.Warning, MessageBoxResult.Cancel);
+
+            if (modeResult == MessageBoxResult.Cancel) return;
+
+            var mode = modeResult == MessageBoxResult.Yes
+                ? PolicyImportMode.Merge
+                : PolicyImportMode.Replace;
+
+            var previous = _config;
+            var candidate = CloneConfig(_config);
+            package.ApplyTo(candidate, mode);
+            _config = candidate;
+
+            bool pushed = await PushConfigAsync(
+                silent: false, collectFromUi: false);
+
+            if (!pushed)
+            {
+                await LoadConfigAsync(attempts: 1);
+                if (!_configLoaded) _config = previous;
+                ApplyImportedConfigToUi();
+                MessageBox.Show("策略未导入：服务未响应或授权失败。", "AppLock",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            ApplyImportedConfigToUi();
+            PolicyStatusText.Text =
+                $"已{(mode == PolicyImportMode.Merge ? "合并" : "替换")}导入 " +
+                $"{package.ProtectedApps.Count} 个应用；密码未改变。";
+            MessageBox.Show("策略导入完成，密码和临时解锁状态未修改。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"导入策略失败：\n{ex.Message}", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private static AppLockConfig CloneConfig(AppLockConfig source)
+    {
+        string json = JsonSerializer.Serialize(source, ConfigStore.JsonOptions);
+        return JsonSerializer.Deserialize<AppLockConfig>(json, ConfigStore.JsonOptions)
+               ?? new AppLockConfig();
+    }
+
+    private void ApplyImportedConfigToUi()
+    {
+        bool previousSuppress = _suppressAutoSave;
+        _suppressAutoSave = true;
+        _syncingToggles = true;
+        try
+        {
+            ProtectionToggle.IsChecked = _config.ProtectionEnabled;
+            UnlockMinutesBox.Value = _config.TempUnlockMinutes;
+            GlobalUnlockToggle.IsChecked = _config.TempUnlockGlobal;
+            MaxAttemptsBox.Value = _config.MaxFailedAttempts;
+            LockoutSecondsBox.Value = _config.LockoutSeconds;
+            PollingBox.Value = _config.PollingIntervalMs;
+            AuditToggle.IsChecked = _config.AuditLoggingEnabled;
+            _allowedWindows = (_config.AllowedWindows ?? new List<TimeWindow>())
+                .Select(w => w.Clone())
+                .ToList();
+
+            RefreshApps();
+            RefreshTrustedParents();
+            UpdateScheduleSummary();
+            UpdateStatus();
+            RefreshSystemStatus();
+
+            if (Application.Current is App app)
+                app.SetTrayIconVisible(!_config.HideTrayIcon);
+        }
+        finally
+        {
+            _syncingToggles = false;
+            _suppressAutoSave = previousSuppress;
+        }
     }
 
     private async void ChangePassword_Click(object sender, RoutedEventArgs e)
@@ -1020,6 +1255,8 @@ public partial class MainWindow
 
     private async void UninstallService_Click(object sender, RoutedEventArgs e)
     {
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
         // 卸载密码由服务端校验（UI 无权限直接 sc delete）
         string password = string.Empty;
 
@@ -1034,7 +1271,16 @@ public partial class MainWindow
             "AppLock", MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (confirm != MessageBoxResult.Yes) return;
 
-        string response = await ServiceClient.UninstallServiceAsync(password);
+        string response = await ServiceClient.UninstallServiceAsync(
+            SettingsSession.Token, password);
+
+        if (response == IpcResponses.Unauthorized)
+        {
+            SettingsSession.Clear();
+            if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+            response = await ServiceClient.UninstallServiceAsync(
+                SettingsSession.Token, password);
+        }
 
         if (response == IpcResponses.Success)
         {
@@ -1123,7 +1369,7 @@ public partial class MainWindow
         bool pushed = await PushConfigAsync();
         if (!pushed)
         {
-            HideTrayToggle.IsChecked = !hide;
+            SetToggleWithoutEvents(HideTrayToggle, !hide);
             _config.HideTrayIcon = !hide;
             MessageBox.Show("保存失败：服务未响应。", "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
@@ -1140,8 +1386,26 @@ public partial class MainWindow
 
         bool enable = IfeoToggle.IsChecked == true;
 
+        if (!await EnsureSettingsAuthorizedAsync(silent: false))
+        {
+            SetToggleWithoutEvents(IfeoToggle, !enable);
+            return;
+        }
+
         // IFEO 需写 HKLM，UI 无权限，必须由服务（SYSTEM）执行
-        string response = await ServiceClient.SetIfeoAsync(enable);
+        string response = await ServiceClient.SetIfeoAsync(enable, SettingsSession.Token);
+
+        if (response == IpcResponses.Unauthorized)
+        {
+            SettingsSession.Clear();
+            if (!await EnsureSettingsAuthorizedAsync(silent: false))
+            {
+                SetToggleWithoutEvents(IfeoToggle, !enable);
+                return;
+            }
+
+            response = await ServiceClient.SetIfeoAsync(enable, SettingsSession.Token);
+        }
 
         if (response == IpcResponses.Success)
         {
@@ -1155,7 +1419,7 @@ public partial class MainWindow
         else
         {
             // 失败时回滚开关状态，不落盘
-            IfeoToggle.IsChecked = !enable;
+            SetToggleWithoutEvents(IfeoToggle, !enable);
             MessageBox.Show(
                 "IFEO 操作失败。\n\n可能原因：\n" +
                 "· 服务未以 SYSTEM 权限运行\n" +
@@ -1167,12 +1431,23 @@ public partial class MainWindow
 
     private async void SetUninstallPassword_Click(object sender, RoutedEventArgs e)
     {
+        if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+
         var dialog = new Views.ChangePasswordWindow(_config.UninstallPasswordConfigured);
         if (dialog.ShowDialog() != true) return;
 
         // 卸载密码走专用 IPC 命令；旧密码由服务端验证
         string hash = PasswordHasher.Hash(dialog.NewPassword);
-        string response = await ServiceClient.SetUninstallPasswordAsync(hash, dialog.OldPassword);
+        string response = await ServiceClient.SetUninstallPasswordAsync(
+            SettingsSession.Token, hash, dialog.OldPassword);
+
+        if (response == IpcResponses.Unauthorized)
+        {
+            SettingsSession.Clear();
+            if (!await EnsureSettingsAuthorizedAsync(silent: false)) return;
+            response = await ServiceClient.SetUninstallPasswordAsync(
+                SettingsSession.Token, hash, dialog.OldPassword);
+        }
 
         if (response == IpcResponses.Success)
         {
@@ -1279,7 +1554,8 @@ public partial class MainWindow
         }
 
         _config.UseSecureDesktop = enable;
-        await PushConfigAsync();
+        if (!await PushConfigAsync())
+            SetToggleWithoutEvents(SecureDesktopToggle, _config.UseSecureDesktop);
     }
 }
 

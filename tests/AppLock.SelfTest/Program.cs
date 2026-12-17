@@ -5,6 +5,7 @@ using AppLock.Core.Apps;
 using AppLock.Core.Config;
 using AppLock.Core.Models;
 using AppLock.Core.Security;
+using System.Text.Json;
 
 // 自测必须写临时目录：ConfigStore 默认指向 C:\ProgramData\AppLock，
 // 曾因在管理员下直跑自测把用户的真实配置（密码/应用/时段）覆盖掉。
@@ -69,12 +70,15 @@ var config = new AppLockConfig
 };
 ConfigStore.Save(config);
 
+string rawState = File.ReadAllText(ConfigStore.StatePath);
 string rawJson = File.ReadAllText(ConfigStore.ConfigPath);
-Check("配置文件已生成", File.Exists(ConfigStore.ConfigPath));
-Check("签名文件已生成", File.Exists(ConfigStore.SignaturePath));
+Check("单文件签名信封已生成", File.Exists(ConfigStore.StatePath));
+Check("兼容配置文件镜像已生成", File.Exists(ConfigStore.ConfigPath));
+Check("兼容签名文件镜像已生成", File.Exists(ConfigStore.SignaturePath));
 Check("密钥文件已生成", File.Exists(ConfigStore.KeyPath));
-Check("密码哈希已加密（enc: 前缀）", rawJson.Contains("\"enc:"));
-Check("配置中不含明文密码", !rawJson.Contains("TestPass"));
+Check("信封包含负载与签名", rawState.Contains("Payload") && rawState.Contains("Signature"));
+Check("密码哈希已加密（enc: 前缀）", rawState.Contains("enc:"));
+Check("配置中不含明文密码", !rawState.Contains("TestPass"));
 
 var loaded = ConfigStore.Load();
 Check("加载后密码哈希已解密", loaded.PasswordHash != null && loaded.PasswordHash.StartsWith("3."));
@@ -114,6 +118,13 @@ ConfigStore.Save(config);
 rawJson = File.ReadAllText(ConfigStore.ConfigPath);
 
 Console.WriteLine("\n=== 5. 配置篡改检测 ===");
+string originalState = File.ReadAllText(ConfigStore.StatePath);
+File.WriteAllText(ConfigStore.StatePath, originalState.Replace("\"Version\": 1", "\"Version\": 2"));
+Check("篡改签名信封识别为 Invalid", ConfigStore.TryLoad(out _) == ConfigLoadResult.Invalid);
+File.WriteAllText(ConfigStore.StatePath, originalState);
+
+// 删除新信封后回退旧格式，验证升级兼容与旧格式篡改检测。
+File.Delete(ConfigStore.StatePath);
 File.WriteAllText(ConfigStore.ConfigPath, rawJson.Replace("\"TempUnlockMinutes\": 15", "\"TempUnlockMinutes\": 999"));
 var tampered = ConfigStore.Load();
 Check("篡改后回退默认配置", tampered.TempUnlockMinutes == 10);
@@ -249,6 +260,84 @@ AppLockConfig MakeConfig(bool global, params ProtectedApp[] apps) => new()
     Check("时段剩余时间不足时不缩短有效期",
         until == new DateTimeOffset(monday1755.AddMinutes(10)));
 }
+
+Console.WriteLine("\n=== 10. 设置授权令牌 ===");
+var settingsAuth = new SettingsAuthorizationStore(TimeSpan.FromMinutes(5));
+string settingsToken = settingsAuth.Issue(processId: 1234, sessionId: "1");
+Check("签发令牌非空", !string.IsNullOrEmpty(settingsToken));
+Check("正确 PID/会话校验通过", settingsAuth.Validate(settingsToken, 1234, "1"));
+Check("错误 PID 校验失败", !settingsAuth.Validate(settingsToken, 5678, "1"));
+Check("错误会话校验失败", !settingsAuth.Validate(settingsToken, 1234, "2"));
+settingsAuth.RevokeAll();
+Check("撤销后令牌失效", !settingsAuth.Validate(settingsToken, 1234, "1"));
+
+Console.WriteLine("\n=== 11. 策略导入导出 ===");
+var policySource = new AppLockConfig
+{
+    PasswordHash = PasswordHasher.Hash("PolicyPassword"),
+    PasswordConfigured = true,
+    TempUnlockMinutes = 25,
+    ProtectionEnabled = false,
+    AuditLoggingEnabled = false,
+    ProtectedApps =
+    {
+        new ProtectedApp
+        {
+            DisplayName = "策略应用",
+            FileName = "policy.exe",
+            ExecutablePath = @"C:\Policy\policy.exe",
+            Sha256 = new string('A', 64)
+        }
+    },
+    AllowedWindows =
+    {
+        new TimeWindow { Days = { DayOfWeek.Monday }, Start = "09:00", End = "18:00" }
+    },
+    TrustedParents = { "code*" }
+};
+
+var policyPackage = PolicyPackage.FromConfig(policySource);
+Check("策略包校验通过", policyPackage.TryValidate(out _));
+string policyJson = JsonSerializer.Serialize(policyPackage, ConfigStore.JsonOptions);
+Check("策略包不含密码哈希", !policyJson.Contains("PasswordHash", StringComparison.OrdinalIgnoreCase));
+
+var policyTarget = new AppLockConfig
+{
+    PasswordHash = "existing-secret",
+    ProtectedApps =
+    {
+        new ProtectedApp { FileName = "existing.exe", ExecutablePath = @"C:\Existing\existing.exe" }
+    },
+    AllowedWindows = { new TimeWindow { Days = { DayOfWeek.Sunday }, Start = "10:00", End = "12:00" } }
+};
+policyPackage.ApplyTo(policyTarget, PolicyImportMode.Merge);
+Check("策略合并保留本机应用", policyTarget.ProtectedApps.Any(a => a.FileName == "existing.exe"));
+Check("策略合并加入策略应用", policyTarget.ProtectedApps.Any(a => a.FileName == "policy.exe"));
+Check("策略合并保留密码字段", policyTarget.PasswordHash == "existing-secret");
+Check("策略强制覆盖数值设置", policyTarget.TempUnlockMinutes == 25);
+
+var replaceTarget = new AppLockConfig
+{
+    ProtectedApps =
+    {
+        new ProtectedApp { FileName = "remove-me.exe", ExecutablePath = @"C:\Remove\remove-me.exe" }
+    }
+};
+policyPackage.ApplyTo(replaceTarget, PolicyImportMode.Replace);
+Check("替换导入移除旧应用", replaceTarget.ProtectedApps.All(a => a.FileName != "remove-me.exe"));
+Check("替换导入保留策略应用", replaceTarget.ProtectedApps.Single().FileName == "policy.exe");
+
+var invalidPolicy = PolicyPackage.FromConfig(policySource);
+invalidPolicy.FormatVersion = 99;
+Check("不支持策略版本会被拒绝", !invalidPolicy.TryValidate(out _));
+
+var invalidSettingsPolicy = PolicyPackage.FromConfig(policySource);
+invalidSettingsPolicy.Settings.TempUnlockMinutes = 0;
+Check("超范围设置会被拒绝", !invalidSettingsPolicy.TryValidate(out _));
+
+var invalidAppPolicy = PolicyPackage.FromConfig(policySource);
+invalidAppPolicy.ProtectedApps[0].FileName = "invalid/name.exe";
+Check("非法应用文件名会被拒绝", !invalidAppPolicy.TryValidate(out _));
 
 Console.WriteLine();
 Console.WriteLine($"=== 结果：{passed} 通过，{failed} 失败 ===");
