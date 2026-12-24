@@ -164,6 +164,62 @@ if (!string.IsNullOrEmpty(selfExe) && File.Exists(selfExe))
     Check("匹配自身进程", AppMetadataReader.Matches(app, Path.GetFileNameWithoutExtension(selfExe), selfExe));
 }
 
+Console.WriteLine("\n=== 7.5 目录规则匹配 ===");
+{
+    var folderRule = new ProtectedApp
+    {
+        RuleType = RuleType.Folder,
+        ExecutablePath = @"D:\Games",
+        FileName = "Games",
+        DisplayName = "Games"
+    };
+
+    Check("目录内直接子文件匹配",
+        AppMetadataReader.Matches(folderRule, "game", @"D:\Games\game.exe"));
+    Check("目录内深层子文件匹配",
+        AppMetadataReader.Matches(folderRule, "tool", @"D:\Games\Sub\Deep\tool.exe"));
+    Check("目录外文件不匹配",
+        !AppMetadataReader.Matches(folderRule, "other", @"D:\Other\other.exe"));
+    Check("同前缀目录不误匹配（Games2）",
+        !AppMetadataReader.Matches(folderRule, "x", @"D:\Games2\x.exe"));
+    Check("大小写不敏感",
+        AppMetadataReader.Matches(folderRule, "g", @"d:\games\g.exe"));
+    Check("相对路径规范化后匹配",
+        AppMetadataReader.Matches(folderRule, "g", @"D:\Games\..\Games\g.exe"));
+    Check("空路径不匹配",
+        !AppMetadataReader.Matches(folderRule, "g", null));
+    Check("目录规则忽略文件名匹配",
+        !AppMetadataReader.Matches(folderRule, "Games", @"C:\Elsewhere\Games.exe"));
+
+    // 末尾带分隔符的目录路径也应正常
+    var trailingSlashRule = new ProtectedApp
+    {
+        RuleType = RuleType.Folder,
+        ExecutablePath = @"D:\Tools\",
+        FileName = "Tools"
+    };
+    Check("目录路径末尾带分隔符也能匹配",
+        AppMetadataReader.Matches(trailingSlashRule, "t", @"D:\Tools\t.exe"));
+
+    // 禁用的目录规则不生效
+    var disabledFolder = new ProtectedApp
+    {
+        RuleType = RuleType.Folder,
+        ExecutablePath = @"D:\Games",
+        FileName = "Games",
+        Enabled = false
+    };
+    Check("禁用的目录规则不匹配",
+        !AppMetadataReader.Matches(disabledFolder, "g", @"D:\Games\g.exe"));
+
+    // File 规则不受目录逻辑影响
+    var fileRule = new ProtectedApp { FileName = "notepad.exe" };
+    Check("File 规则仍按文件名匹配",
+        AppMetadataReader.Matches(fileRule, "notepad", @"C:\Windows\notepad.exe"));
+    Check("File 规则不按目录匹配",
+        !AppMetadataReader.Matches(fileRule, "other", @"D:\Games\other.exe"));
+}
+
 Console.WriteLine("\n=== 8. 通配符匹配（TrustedParents）===");
 var testConfig = new AppLockConfig { TrustedParents = { "code*", "explorer" } };
 Check("通配符 code* 匹配 code", testConfig.TrustedParents.Any(p => p == "code*"));

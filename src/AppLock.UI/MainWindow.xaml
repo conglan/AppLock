@@ -94,10 +94,27 @@
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
 
-                                <ui:Button Grid.Column="0" Content="添加" Height="36"
-                                           Icon="{ui:SymbolIcon Add24}" Appearance="Primary"
-                                           Padding="14,0" Margin="0,0,8,0"
-                                           Click="AddApp_Click" />
+                                <!-- 添加：下拉菜单，支持「应用」和「文件夹」两种规则 -->
+                                <ui:DropDownButton Grid.Column="0" Content="添加" Height="36"
+                                                   Icon="{ui:SymbolIcon Add24}" Appearance="Primary"
+                                                   Padding="14,0" Margin="0,0,8,0">
+                                    <ui:DropDownButton.Flyout>
+                                        <Menu>
+                                            <MenuItem Header="添加应用…"
+                                                      Click="AddApp_Click">
+                                                <MenuItem.Icon>
+                                                    <ui:SymbolIcon Symbol="Window24" />
+                                                </MenuItem.Icon>
+                                            </MenuItem>
+                                            <MenuItem Header="添加文件夹…"
+                                                      Click="AddFolder_Click">
+                                                <MenuItem.Icon>
+                                                    <ui:SymbolIcon Symbol="Folder24" />
+                                                </MenuItem.Icon>
+                                            </MenuItem>
+                                        </Menu>
+                                    </ui:DropDownButton.Flyout>
+                                </ui:DropDownButton>
                                 <ui:Button x:Name="RemoveAppButton" Grid.Column="1" Content="移除" Height="36"
                                            Icon="{ui:SymbolIcon Delete24}" Appearance="Secondary"
                                            Padding="14,0" Margin="0,0,8,0" IsEnabled="False"
@@ -254,9 +271,27 @@
                                                     TextTrimming 不会生效，长应用名会溢出压到「分组」列。
                                                 -->
                                                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"
-                                                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                                                               TextTrimming="CharacterEllipsis" />
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <!-- 文件夹规则徽章：与普通应用区分 -->
+                                                        <Border Background="{DynamicResource AccentFillColorDefaultBrush}"
+                                                                CornerRadius="3" Padding="5,1" Margin="6,0,0,0"
+                                                                VerticalAlignment="Center">
+                                                            <Border.Style>
+                                                                <Style TargetType="Border">
+                                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding RuleTypeText}" Value="文件夹">
+                                                                            <Setter Property="Visibility" Value="Visible" />
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </Border.Style>
+                                                            <TextBlock Text="文件夹" FontSize="10" Foreground="White" />
+                                                        </Border>
+                                                    </StackPanel>
                                                     <TextBlock Text="{Binding FileName}" Style="{StaticResource HintText}"
                                                                TextTrimming="CharacterEllipsis" />
                                                 </StackPanel>

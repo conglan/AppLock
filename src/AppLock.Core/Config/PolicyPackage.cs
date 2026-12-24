@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using AppLock.Core.Models;
 
 namespace AppLock.Core.Config;
@@ -106,12 +106,31 @@ public sealed class PolicyPackage
             if (app == null)
                 return Fail("受保护应用列表包含空条目。", out error);
 
-            if (string.IsNullOrWhiteSpace(app.FileName) ||
-                app.FileName.Length > 260 ||
-                !app.FileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
-                app.FileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            if (app.RuleType == RuleType.Folder)
             {
-                return Fail($"无效的应用文件名：{app.FileName}", out error);
+                // 目录规则：FileName 是目录名，不要求 .exe 后缀
+                if (string.IsNullOrWhiteSpace(app.FileName) ||
+                    app.FileName.Length > 260 ||
+                    app.FileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                {
+                    return Fail($"无效的目录名称：{app.FileName}", out error);
+                }
+
+                if (string.IsNullOrWhiteSpace(app.ExecutablePath) ||
+                    app.ExecutablePath.Length > 1024)
+                {
+                    return Fail($"目录路径无效：{app.FileName}", out error);
+                }
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(app.FileName) ||
+                    app.FileName.Length > 260 ||
+                    !app.FileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                    app.FileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                {
+                    return Fail($"无效的应用文件名：{app.FileName}", out error);
+                }
             }
 
             if ((app.DisplayName?.Length ?? 0) > 200 ||

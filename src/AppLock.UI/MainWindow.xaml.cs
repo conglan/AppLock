@@ -882,6 +882,82 @@ public partial class MainWindow
         await PushConfigAsync();
     }
 
+    private async void AddFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "选择要保护的文件夹",
+            Multiselect = false
+        };
+
+        if (dialog.ShowDialog() != true) return;
+
+        string folderPath = dialog.FolderName;
+
+        // 去重：同一目录（忽略大小写与末尾分隔符）只允许一条规则
+        string normalized = folderPath.TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        bool exists = _config.ProtectedApps.Any(a =>
+            a.RuleType == RuleType.Folder &&
+            string.Equals(
+                a.ExecutablePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                normalized,
+                StringComparison.OrdinalIgnoreCase));
+
+        if (exists)
+        {
+            MessageBox.Show("该文件夹已在保护列表中。", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        // 统计目录下的 exe 数量，让用户确认影响范围
+        int exeCount = 0;
+        try
+        {
+            exeCount = Directory.EnumerateFiles(
+                folderPath, "*.exe", SearchOption.AllDirectories).Count();
+        }
+        catch
+        {
+            // 无权限枚举时忽略，不影响添加
+        }
+
+        string confirmMessage =
+            $"将保护整个文件夹：\n{folderPath}\n\n" +
+            $"该文件夹及其子文件夹下的所有程序（当前约 {exeCount} 个 .exe）" +
+            $"启动时都需要输入密码。\n\n" +
+            "注意：把程序复制到该文件夹外即可绕过此规则。\n\n" +
+            "确定要添加吗？";
+
+        if (MessageBox.Show(confirmMessage, "AppLock · 添加文件夹保护",
+                MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
+        {
+            return;
+        }
+
+        try
+        {
+            var app = AppMetadataReader.ReadFolder(folderPath);
+
+            string selectedGroup = GroupFilterCombo.SelectedItem as string ?? AllGroupsFilter;
+            if (selectedGroup != AllGroupsFilter && selectedGroup != UngroupedFilter)
+                app.Group = selectedGroup;
+
+            _config.ProtectedApps.Add(app);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"无法添加文件夹：\n{ex.Message}", "AppLock",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        RefreshApps();
+        await PushConfigAsync();
+    }
+
     private async void RemoveApp_Click(object sender, RoutedEventArgs e)
     {
         var selected = AppsListView.SelectedItems.Cast<ProtectedApp>().ToList();
