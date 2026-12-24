@@ -172,11 +172,16 @@
                                     <ColumnDefinition Width="90" />
                                     <ColumnDefinition Width="80" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="1" Text="应用" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="2" Text="分组" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="3" Text="发布者" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="4" Text="每日上限" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="5" Text="状态" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="1" Text="应用" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                                <TextBlock Grid.Column="2" Text="分组" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                                <TextBlock Grid.Column="3" Text="发布者" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                                <TextBlock Grid.Column="4" Text="每日上限" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                                <TextBlock Grid.Column="5" Text="状态" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                             </Grid>
 
                             <Separator Grid.Row="0" VerticalAlignment="Bottom" />
@@ -194,8 +199,33 @@
                                     <Style TargetType="ListViewItem">
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                                         <Setter Property="Padding" Value="0" />
-                                        <Setter Property="Margin" Value="0" />
+                                        <Setter Property="Margin" Value="0,1" />
                                         <Setter Property="MinHeight" Value="0" />
+                                        <!-- 圆角：默认选中态是直角蓝框，与卡片圆角风格割裂 -->
+                                        <Setter Property="Template">
+                                            <Setter.Value>
+                                                <ControlTemplate TargetType="ListViewItem">
+                                                    <Border x:Name="RowBorder"
+                                                            Background="Transparent"
+                                                            CornerRadius="6"
+                                                            Padding="{TemplateBinding Padding}"
+                                                            SnapsToDevicePixels="True">
+                                                        <ContentPresenter HorizontalAlignment="Stretch"
+                                                                          VerticalAlignment="Center" />
+                                                    </Border>
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="RowBorder" Property="Background"
+                                                                    Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                                                        </Trigger>
+                                                        <Trigger Property="IsSelected" Value="True">
+                                                            <Setter TargetName="RowBorder" Property="Background"
+                                                                    Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Setter.Value>
+                                        </Setter>
                                     </Style>
                                 </ListView.ItemContainerStyle>
                                 <ListView.ItemTemplate>
@@ -212,22 +242,33 @@
                                             <CheckBox Grid.Column="0"
                                                       IsChecked="{Binding RelativeSource={RelativeSource AncestorType=ListViewItem}, Path=IsSelected, Mode=TwoWay}"
                                                       VerticalAlignment="Center" HorizontalAlignment="Center" />
-                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="14,0,0,0">
-                                                <Image Source="{Binding IconSource}" Width="24" Height="24"
+                                            <Grid Grid.Column="1" Margin="14,0,12,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <Image Grid.Column="0" Source="{Binding IconSource}" Width="24" Height="24"
                                                        Margin="0,0,10,0" VerticalAlignment="Center" />
-                                                <StackPanel>
-                                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" />
-                                                    <TextBlock Text="{Binding FileName}" Style="{StaticResource HintText}" />
+                                                <!--
+                                                    用 Grid 而非 StackPanel：StackPanel 以无限宽度测量子元素，
+                                                    TextTrimming 不会生效，长应用名会溢出压到「分组」列。
+                                                -->
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                                               TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding FileName}" Style="{StaticResource HintText}"
+                                                               TextTrimming="CharacterEllipsis" />
                                                 </StackPanel>
-                                            </StackPanel>
+                                            </Grid>
                                             <TextBlock Grid.Column="2" Text="{Binding Group}"
-                                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                                       Style="{StaticResource ListCellText}" />
                                             <TextBlock Grid.Column="3" Text="{Binding Publisher}"
-                                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                                       Style="{StaticResource ListCellText}" />
                                             <TextBlock Grid.Column="4" Text="{Binding UsageLimitText}"
-                                                       VerticalAlignment="Center" />
+                                                       Style="{StaticResource ListCellText}" />
                                             <TextBlock Grid.Column="5" Text="{Binding StatusText}"
-                                                       VerticalAlignment="Center" />
+                                                       Style="{StaticResource ListCellText}" />
                                         </Grid>
                                     </DataTemplate>
                                 </ListView.ItemTemplate>
@@ -356,7 +397,8 @@
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
-                                                <TextBlock Grid.Column="0" Text="{Binding}" VerticalAlignment="Center" />
+                                                <TextBlock Grid.Column="0" Text="{Binding}" VerticalAlignment="Center"
+                                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                                 <ui:Button Grid.Column="1" Icon="{ui:SymbolIcon Delete24}"
                                                            Appearance="Transparent" Padding="6"
                                                            Click="RemoveTrustedParent_Click" Tag="{Binding}" />
@@ -588,8 +630,32 @@
                                 <Style TargetType="ListViewItem">
                                     <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                                     <Setter Property="Padding" Value="0" />
-                                    <Setter Property="Margin" Value="0" />
+                                    <Setter Property="Margin" Value="0,1" />
                                     <Setter Property="MinHeight" Value="0" />
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ListViewItem">
+                                                <Border x:Name="RowBorder"
+                                                        Background="Transparent"
+                                                        CornerRadius="6"
+                                                        Padding="{TemplateBinding Padding}"
+                                                        SnapsToDevicePixels="True">
+                                                    <ContentPresenter HorizontalAlignment="Stretch"
+                                                                      VerticalAlignment="Center" />
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="RowBorder" Property="Background"
+                                                                Value="{DynamicResource SubtleFillColorSecondaryBrush}" />
+                                                    </Trigger>
+                                                    <Trigger Property="IsSelected" Value="True">
+                                                        <Setter TargetName="RowBorder" Property="Background"
+                                                                Value="{DynamicResource SubtleFillColorTertiaryBrush}" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
                                 </Style>
                             </ListView.ItemContainerStyle>
                             <ListView.ItemTemplate>
@@ -600,9 +666,13 @@
                                             <ColumnDefinition Width="140" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0" Text="{Binding TimestampText}" Style="{StaticResource HintText}" />
-                                        <TextBlock Grid.Column="1" Text="{Binding Event}" FontWeight="SemiBold" />
-                                        <TextBlock Grid.Column="2" Text="{Binding Detail}" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="0" Text="{Binding TimestampText}"
+                                                   Style="{StaticResource HintText}" />
+                                        <TextBlock Grid.Column="1" Text="{Binding Event}" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                                        <TextBlock Grid.Column="2" Text="{Binding Detail}"
+                                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
                                     </Grid>
                                 </DataTemplate>
                             </ListView.ItemTemplate>

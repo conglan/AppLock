@@ -31,4 +31,16 @@
         <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
 
+    <!--
+        列表行正文文字。
+        WPF-UI 的 ListViewItem 默认样式把 Foreground 设为次要色（偏暗），
+        导致「分组/发布者/每日上限/状态」等列在深色背景上几乎看不清。
+        这里定义主文字色样式，供列表各列显式引用。
+    -->
+    <Style x:Key="ListCellText" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+
 </ResourceDictionary>
