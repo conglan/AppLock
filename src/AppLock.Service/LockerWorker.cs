@@ -296,7 +296,8 @@ public sealed class LockerWorker : BackgroundService
                             continue;
                         }
 
-                        string? filePath = TryGetMainModulePath(p);
+                        string? filePath = TryGetMainModulePath(p) ??
+                            NativeProcess.GetImagePath(p.Handle);
                         string procName = p.ProcessName;
 
                         // 父进程免疫继承（p.Handle 可能抛异常，需单独保护）
@@ -681,7 +682,7 @@ public sealed class LockerWorker : BackgroundService
             }
         }
 
-        string targetPath = filePath ?? p.ProcessName;
+        string targetPath = filePath ?? rule.ExecutablePath;
         TryKill(p, appKey, $"命中保护规则：{rule.DisplayName}");
 
         if (config.AuditLoggingEnabled)

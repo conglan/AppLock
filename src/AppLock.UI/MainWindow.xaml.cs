@@ -626,7 +626,7 @@ public partial class MainWindow
         }
 
         StatusText.Text = _config.ProtectionEnabled
-            ? $"保护中 · {_config.ProtectedApps.Count(a => a.Enabled)} 个应用"
+            ? $"保护中 · {_config.ProtectedApps.Count(a => a.Enabled)} 个启用 / 共 {_config.ProtectedApps.Count} 个"
             : "保护已暂停";
     }
 

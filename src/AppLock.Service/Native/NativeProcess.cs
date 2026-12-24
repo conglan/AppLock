@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace AppLock.Service.Native;
 
@@ -22,6 +23,11 @@ internal static class NativeProcess
         ref PROCESS_BASIC_INFORMATION processInformation,
         int processInformationLength, out int returnLength);
 
+    [DllImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW",
+        CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageName(
+        IntPtr processHandle, uint flags, StringBuilder imageName, ref uint size);
+
     /// <summary>获取父进程 PID，失败返回 -1。</summary>
     public static int GetParentProcessId(IntPtr processHandle)
     {
@@ -35,6 +41,23 @@ internal static class NativeProcess
         catch
         {
             return -1;
+        }
+    }
+
+    /// <summary>获取进程映像路径；主模块读取失败时可用此 API 兜底。</summary>
+    public static string? GetImagePath(IntPtr processHandle)
+    {
+        try
+        {
+            var imageName = new StringBuilder(32768);
+            uint size = (uint)imageName.Capacity;
+            return QueryFullProcessImageName(processHandle, 0, imageName, ref size)
+                ? imageName.ToString()
+                : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 }
