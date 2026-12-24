@@ -27,7 +27,11 @@ public static class IfeoManager
     {
         try
         {
-            if (!File.Exists(launcherPath))
+            // 调用方可能把 GetDebugger 的返回值（已带引号）原样传回，
+            // 必须先去掉引号再做存在性检查：File.Exists("\"C:\...\"") 恒为 false，
+            // 会让「摘除 → 启动 → 恢复」流程静默丢失 IFEO 注册。
+            string normalized = NormalizeLauncherPath(launcherPath);
+            if (normalized.Length == 0 || !File.Exists(normalized))
                 return false;
 
             using var key = Registry.LocalMachine.CreateSubKey(
@@ -37,14 +41,7 @@ public static class IfeoManager
                 return false;
 
             // Debugger 值必须带引号，否则路径含空格时会被截断。
-            // 注意：GetDebugger 返回的值本身已带引号，若调用方把该值原样传回
-            // （如 LAUNCH_TARGET 的「摘除→启动→恢复」流程），这里必须避免重复加引号，
-            // 否则会写成 ""C:\...\AppLock.Launcher.exe""，导致系统无法启动目标程序。
-            string value = launcherPath;
-            if (!(value.StartsWith('"') && value.EndsWith('"')))
-                value = $"\"{value}\"";
-
-            key.SetValue("Debugger", value, RegistryValueKind.String);
+            key.SetValue("Debugger", $"\"{normalized}\"", RegistryValueKind.String);
             return true;
         }
         catch
@@ -53,23 +50,46 @@ public static class IfeoManager
         }
     }
 
+    /// <summary>去掉路径两端可能存在的引号与空白。</summary>
+    public static string NormalizeLauncherPath(string? path)
+    {
+        string value = (path ?? string.Empty).Trim();
+        if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
+            value = value[1..^1].Trim();
+        return value;
+    }
+
     /// <summary>
     /// 移除指定 exe 的 IFEO Debugger 值。
     /// 键不存在时视为成功（幂等）。
+    ///
+    /// 若删除后该键已无任何值且无子键，则一并删除该键：
+    /// 只删值会留下空键，长期累积污染注册表（曾清理出 20 个空键）。
+    /// 键里若还有其它软件写入的值（GlobalFlag / MitigationOptions 等），
+    /// 必须保留，不能整键删除。
     /// </summary>
     public static bool Unregister(string exeFileName)
     {
         try
         {
-            using var key = Registry.LocalMachine.OpenSubKey(
-                $@"{IfeoRoot}\{exeFileName}", writable: true);
+            using (var key = Registry.LocalMachine.OpenSubKey(
+                $@"{IfeoRoot}\{exeFileName}", writable: true))
+            {
+                if (key == null)
+                    return true;
 
-            if (key == null)
-                return true;
+                if (key.GetValue("Debugger") != null)
+                    key.DeleteValue("Debugger", throwOnMissingValue: false);
 
-            if (key.GetValue("Debugger") != null)
-                key.DeleteValue("Debugger", throwOnMissingValue: false);
+                bool hasValues = key.ValueCount > 0;
+                bool hasSubKeys = key.SubKeyCount > 0;
+                if (hasValues || hasSubKeys)
+                    return true;
+            }
 
+            // 空键：整键删除（using 已释放句柄）
+            Registry.LocalMachine.DeleteSubKey(
+                $@"{IfeoRoot}\{exeFileName}", throwOnMissingSubKey: false);
             return true;
         }
         catch

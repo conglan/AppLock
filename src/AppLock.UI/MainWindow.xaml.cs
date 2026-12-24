@@ -2074,9 +2074,14 @@ public partial class MainWindow
         if (response == IpcResponses.Success)
         {
             _config.IfeoEnabled = enable;
+
+            // 只统计启用项：停用的应用不会注册 IFEO，
+            // 用 ProtectedApps.Count 会把停用项也算进去，提示数字与实际不符。
+            int enabledCount = _config.ProtectedApps.Count(a => a.Enabled);
+
             MessageBox.Show(
                 enable
-                    ? $"已为 {_config.ProtectedApps.Count} 个应用注册 IFEO 预启动拦截。"
+                    ? $"已为 {enabledCount} 个应用注册 IFEO 预启动拦截。"
                     : "已取消所有 IFEO 注册。",
                 "AppLock", MessageBoxButton.OK, MessageBoxImage.Information);
         }

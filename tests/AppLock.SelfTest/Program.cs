@@ -5,6 +5,7 @@ using AppLock.Core.Apps;
 using AppLock.Core.Config;
 using AppLock.Core.Models;
 using AppLock.Core.Security;
+using AppLock.Core.SystemIntegration;
 using System.Text.Json;
 
 // 自测必须写临时目录：ConfigStore 默认指向 C:\ProgramData\AppLock，
@@ -371,6 +372,29 @@ Check("累计 60 分钟触发上限",
     usageTracker.UpdateAndCheck("app", active: true, usageStart.AddMinutes(60), 60));
 Check("次日自动重置",
     !usageTracker.UpdateAndCheck("app", active: true, usageStart.AddDays(1), 60));
+
+Console.WriteLine("\n=== 13. IFEO 路径规范化 ===");
+// GetDebugger 返回的 Debugger 值带引号，HandleLaunchTargetAsync 会把它原样传回
+// Register 做「摘除 → 启动 → 恢复」。若 Register 先做 File.Exists 再处理引号，
+// File.Exists("\"C:\...\"") 恒为 false，恢复会静默失败，该应用永久失去零闪烁拦截。
+Check("去引号：普通路径原样返回",
+    IfeoManager.NormalizeLauncherPath(@"C:\App\AppLock.Launcher.exe") == @"C:\App\AppLock.Launcher.exe");
+Check("去引号：剥离两端引号",
+    IfeoManager.NormalizeLauncherPath("\"C:\\App\\AppLock.Launcher.exe\"") == @"C:\App\AppLock.Launcher.exe");
+Check("去引号：剥离引号与空白",
+    IfeoManager.NormalizeLauncherPath("  \"C:\\App\\AppLock.Launcher.exe\"  ") == @"C:\App\AppLock.Launcher.exe");
+Check("去引号：null 返回空串", IfeoManager.NormalizeLauncherPath(null) == string.Empty);
+Check("去引号：空串返回空串", IfeoManager.NormalizeLauncherPath("") == string.Empty);
+Check("去引号：只有引号返回空串", IfeoManager.NormalizeLauncherPath("\"\"") == string.Empty);
+Check("去引号：单侧引号不剥离",
+    IfeoManager.NormalizeLauncherPath("\"C:\\App\\AppLock.Launcher.exe") == "\"C:\\App\\AppLock.Launcher.exe");
+
+// 恢复流程的关键回归：带引号的路径经规范化后必须能通过存在性检查。
+string realLauncher = Path.Combine(testDir, "AppLock.Launcher.exe");
+File.WriteAllText(realLauncher, "stub");
+Check("带引号路径规范化后文件存在",
+    File.Exists(IfeoManager.NormalizeLauncherPath($"\"{realLauncher}\"")));
+Check("未规范化时文件不存在（复现原缺陷）", !File.Exists($"\"{realLauncher}\""));
 
 Console.WriteLine();
 Console.WriteLine($"=== 结果：{passed} 通过，{failed} 失败 ===");

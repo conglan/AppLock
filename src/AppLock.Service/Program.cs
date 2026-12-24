@@ -95,7 +95,15 @@ static int RunCli(string[] args)
                 return 2;
             }
 
-            var config = ConfigStore.Load();
+            // 必须用 TryLoad 区分「未设置密码」与「配置不可信」。
+            // ConfigStore.Load() 在校验失败时返回默认配置（HasUninstallPassword=false），
+            // 直接用它会让「篡改/损坏 config.state」变成绕过卸载密码的后门。
+            var loadResult = ConfigStore.TryLoad(out var config);
+            if (loadResult == ConfigLoadResult.Invalid)
+            {
+                Console.Error.WriteLine("配置校验失败，拒绝卸载。");
+                return 2;
+            }
 
             // 未设置卸载密码 → 允许卸载
             if (!config.HasUninstallPassword)
@@ -105,12 +113,17 @@ static int RunCli(string[] args)
         }
 
         // 供安装包判断是否需要弹出卸载密码框。
-        // 退出码：0 = 已设置卸载密码，1 = 未设置，2 = 读取失败
+        // 退出码：0 = 已设置卸载密码，1 = 未设置，2 = 读取失败/配置不可信
         case "--has-uninstall-password":
         {
             try
             {
-                var config = ConfigStore.Load();
+                // 配置不可信时按「已设置密码」处理（返回 2），
+                // 让安装包弹出密码框而不是直接放行卸载。
+                var loadResult = ConfigStore.TryLoad(out var config);
+                if (loadResult == ConfigLoadResult.Invalid)
+                    return 2;
+
                 return config.HasUninstallPassword ? 0 : 1;
             }
             catch

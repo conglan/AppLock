@@ -146,11 +146,21 @@ public sealed class LockerWorker : BackgroundService
         try
         {
             var config = _config;
-            if (!config.IfeoEnabled) return;
 
             string launcherPath = Path.Combine(
                 Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory,
                 "AppLock.Launcher.exe");
+
+            // IFEO 开关已关闭：必须清掉所有 AppLock 注册项。
+            // 否则用户关掉开关后，注册表里的旧项仍会让 Launcher 拦截受保护应用
+            // （表现为「明明关了 IFEO，启动应用还是要密码」）。
+            if (!config.IfeoEnabled)
+            {
+                var (_, cleaned) = IfeoManager.SyncAll(Array.Empty<string>(), launcherPath);
+                if (cleaned > 0)
+                    _logger.LogInformation("IFEO 已关闭，清理残留注册 {Count} 项。", cleaned);
+                return;
+            }
 
             if (!File.Exists(launcherPath))
             {
@@ -165,8 +175,10 @@ public sealed class LockerWorker : BackgroundService
                 .Select(a => a.FileName)
                 .ToList();
 
-            if (exeNames.Count == 0) return;
-
+            // 注意：exeNames 为空时**不能**提前返回。
+            // 用户把所有应用都停用后，注册表里的旧项必须被清掉，
+            // 否则停用的应用仍会被 Launcher 拦截（这正是「停用后还要密码」的成因之一）。
+            // SyncAll 收到空列表时会清理全部 AppLock 注册项。
             var (registered, removed) = IfeoManager.SyncAll(exeNames, launcherPath);
             _logger.LogInformation("IFEO 已同步：{Registered}/{Total} 个注册，清理 {Removed} 个失效项。",
                 registered, exeNames.Count, removed);
@@ -1500,11 +1512,11 @@ public sealed class LockerWorker : BackgroundService
             .Select(a => a.FileName)
             .ToList();
 
-        // 启用 IFEO 但没有任何受保护应用时，注册必然为 0 个。
+        // 启用 IFEO 但没有任何「启用」的应用时，注册必然为 0 个。
         // 直接返回错误，避免 UI 提示「已为 0 个应用注册」却把开关置为开启。
         if (enable && exeNames.Count == 0)
         {
-            _logger.LogWarning("IFEO 启用失败：受保护应用列表为空。");
+            _logger.LogWarning("IFEO 启用失败：没有已启用的受保护应用。");
             await writer.WriteLineAsync(IpcResponses.Error);
             return;
         }
@@ -1526,9 +1538,11 @@ public sealed class LockerWorker : BackgroundService
             }
             else
             {
-                foreach (string name in exeNames)
-                    IfeoManager.Unregister(name);
-                _logger.LogInformation("IFEO 已取消所有注册。");
+                // 关闭 IFEO 时必须清理**全部** AppLock 注册项，而不只是当前启用的应用。
+                // 已停用应用可能残留旧注册（历史版本或手工操作留下），
+                // 只遍历 exeNames 会把这些项留在注册表里，导致「已关闭 IFEO 仍被拦截」。
+                var (_, removed) = IfeoManager.SyncAll(Array.Empty<string>(), launcherPath);
+                _logger.LogInformation("IFEO 已取消所有注册（清理 {Removed} 项）。", removed);
             }
         }
         catch (Exception ex)
@@ -1716,8 +1730,19 @@ public sealed class LockerWorker : BackgroundService
             {
                 try
                 {
-                    IfeoManager.Register(exeName, savedDebugger);
-                    _logger.LogInformation("已恢复 IFEO：{Exe}", exeName);
+                    // Register 返回 false 表示恢复失败（路径失效/注册表被拒）。
+                    // 必须区分记录：静默失败会让该应用永久失去零闪烁拦截，
+                    // 表现为「下次启动先闪一下窗口再被杀」。
+                    if (IfeoManager.Register(exeName, savedDebugger))
+                    {
+                        _logger.LogInformation("已恢复 IFEO：{Exe}", exeName);
+                    }
+                    else
+                    {
+                        _logger.LogError("恢复 IFEO 失败：{Exe}（Debugger={Debugger}）", exeName, savedDebugger);
+                        if (_config.AuditLoggingEnabled)
+                            AuditLog.Write("IFEO_RESTORE_FAIL", Path.GetFileNameWithoutExtension(exeName), savedDebugger);
+                    }
                 }
                 catch (Exception ex)
                 {

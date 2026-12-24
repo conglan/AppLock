@@ -112,10 +112,12 @@ begin
   ServiceExe := ExpandConstant('{app}\{#ServiceExe}');
   if not FileExists(ServiceExe) then Exit;
 
-  { 退出码：0 = 已设置卸载密码，1 = 未设置，2 = 读取失败 }
+  { 退出码：0 = 已设置卸载密码，1 = 未设置，2 = 读取失败/配置不可信
+    失败关闭：2 必须按「已设置密码」处理，否则篡改 config.state 让校验失败，
+    就能跳过密码框直接卸载。 }
   if Exec(ServiceExe, '--has-uninstall-password', '', SW_HIDE,
           ewWaitUntilTerminated, ResultCode) then
-    Result := (ResultCode = 0);
+    Result := (ResultCode <> 1);
 end;
 
 function VerifyUninstallPassword(const Password: String): Boolean;
