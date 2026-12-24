@@ -342,11 +342,16 @@ public partial class PasswordPromptWindow
 
             if (response != IpcResponses.Success)
             {
+                // 服务端已把真实原因写入审计日志（LAUNCH_FAILED），
+                // 这里只给可操作的结论，不再罗列「服务未以 SYSTEM 运行」这类
+                // 与实际失败无关的猜测——那会把用户引向错误方向。
                 MessageBox.Show(
                     "启动失败：服务未能启动目标程序。\n\n" +
-                    "可能原因：\n" +
-                    "· 服务未以 SYSTEM 权限运行\n" +
-                    "· 目标程序路径无效",
+                    "常见原因：\n" +
+                    "· 目标程序需要管理员权限，但 UAC 被取消\n" +
+                    "· 目标程序已被删除或路径失效\n" +
+                    "· 服务未运行\n\n" +
+                    "详细信息见「审计日志」中的 LAUNCH_FAILED 记录。",
                     "AppLock", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }

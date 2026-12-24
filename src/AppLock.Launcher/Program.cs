@@ -20,6 +20,23 @@ using AppLock.Core.SystemIntegration;
 
 const uint ASFW_ANY = 0xFFFFFFFF;
 
+const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
+const uint SEE_MASK_NOASYNC = 0x00000100;
+const int SW_SHOWNORMAL = 1;
+
+// ───────────────────────── 提权代理模式 ─────────────────────────
+// 服务（SYSTEM）无法用 CreateProcessAsUser 启动清单要求提升权限的目标
+// （requireAdministrator / highestAvailable / autoElevate，错误码 740）。
+// 此时服务会在用户会话里启动本程序并传入 --shell-launch <目标路径>，
+// 由本程序调用 ShellExecuteEx("runas") 让 Windows 弹出 UAC。
+//
+// 退出码：0 = 已启动；1223 = 用户取消 UAC；其他 = 失败。
+// 本模式不弹自己的 MessageBox，错误由服务端统一提示。
+if (args.Length >= 2 && args[0] == "--shell-launch")
+{
+    return ShellLaunch(args[1]);
+}
+
 if (args.Length == 0)
 {
     ShowError("用法：AppLock.Launcher.exe <目标程序路径> [参数...]");
@@ -87,11 +104,39 @@ static void ShowError(string message)
     }
 }
 
-[DllImport("user32.dll", CharSet = CharSet.Unicode)]
-static extern int NativeMessageBox(IntPtr hWnd, string text, string caption, uint type);
+/// <summary>
+/// 提权代理：用 ShellExecuteEx("runas") 启动目标，让 Windows 弹出 UAC。
+/// 只负责「把目标交给系统启动」，不等待目标进程退出。
+/// </summary>
+static int ShellLaunch(string targetPath)
+{
+    if (!File.Exists(targetPath))
+        return 2;
 
-[DllImport("user32.dll")]
-static extern bool AllowSetForegroundWindow(uint dwProcessId);
+    var sei = new SHELLEXECUTEINFO
+    {
+        cbSize = Marshal.SizeOf<SHELLEXECUTEINFO>(),
+        // NOCLOSEPROCESS：拿到进程句柄以确认启动成功
+        // NOASYNC：调用返回时启动动作已完成（否则 UAC 结果拿不到）
+        fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb = "runas",
+        lpFile = targetPath,
+        lpDirectory = Path.GetDirectoryName(targetPath),
+        nShow = SW_SHOWNORMAL
+    };
+
+    if (!ShellExecuteEx(ref sei))
+    {
+        int err = Marshal.GetLastWin32Error();
+        // 1223 = ERROR_CANCELLED，用户点了「否」
+        return err == 1223 ? 1223 : 3;
+    }
+
+    if (sei.hProcess != IntPtr.Zero)
+        CloseHandle(sei.hProcess);
+
+    return 0;
+}
 
 static async Task<string> RequestLaunchAsync(string targetPath)
 {
@@ -136,4 +181,36 @@ static async Task<(bool Approved, bool Pending)> RequestApprovalAsync(string app
     {
         return (false, false);
     }
+}
+
+[DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+static extern bool ShellExecuteEx(ref SHELLEXECUTEINFO info);
+
+[DllImport("kernel32.dll", SetLastError = true)]
+static extern bool CloseHandle(IntPtr hObject);
+
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+static extern int NativeMessageBox(IntPtr hWnd, string text, string caption, uint type);
+
+[DllImport("user32.dll")]
+static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+struct SHELLEXECUTEINFO
+{
+    public int cbSize;
+    public uint fMask;
+    public IntPtr hwnd;
+    public string? lpVerb;
+    public string? lpFile;
+    public string? lpParameters;
+    public string? lpDirectory;
+    public int nShow;
+    public IntPtr hInstApp;
+    public IntPtr lpIDList;
+    public string? lpClass;
+    public IntPtr hkeyClass;
+    public uint dwHotKey;
+    public IntPtr hIcon;
+    public IntPtr hProcess;
 }

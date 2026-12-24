@@ -441,11 +441,11 @@ public sealed class LockerWorker : BackgroundService
         string uiPath = Path.Combine(AppContext.BaseDirectory, "AppLock.UI.exe");
         if (!File.Exists(uiPath)) return;
 
-        var (ok, error) = AppLock.Service.Native.UserSessionLauncher.Launch(uiPath);
-        if (ok)
+        var result = AppLock.Service.Native.UserSessionLauncher.Launch(uiPath);
+        if (result.Success)
             _logger.LogInformation("检测到 UI 未运行，已自动拉起。");
         else
-            _logger.LogDebug("自动拉起 UI 失败：{Error}", error);
+            _logger.LogDebug("自动拉起 UI 失败：{Error}", result.Error);
     }
 
     private static string? TryGetMainModulePath(Process p)
@@ -1665,9 +1665,25 @@ public sealed class LockerWorker : BackgroundService
             }
 
             // 2. 在用户会话启动
-            var (ok, error) = UserSessionLauncher.Launch(targetPath);
+            var result = UserSessionLauncher.Launch(targetPath);
 
-            if (ok)
+            // 目标程序要求提升权限（清单 requireAdministrator / highestAvailable / autoElevate）：
+            // CreateProcessAsUser 用普通用户令牌必然返回 740，只能让 Windows 走 UAC。
+            // 由 Launcher 在用户会话里调用 ShellExecuteEx("runas")，服务等待其退出。
+            if (!result.Success && result.ElevationRequired)
+            {
+                _logger.LogInformation(
+                    "目标需要管理员权限（错误码 740），改走 UAC 提权：{Path}", targetPath);
+
+                string helperPath = Path.Combine(
+                    Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory,
+                    "AppLock.Launcher.exe");
+
+                result = UserSessionLauncher.LaunchElevatedViaShell(
+                    targetPath, helperPath, TimeSpan.FromSeconds(120));
+            }
+
+            if (result.Success)
             {
                 _logger.LogInformation("已在用户会话启动：{Path}", targetPath);
                 if (_config.AuditLoggingEnabled)
@@ -1676,7 +1692,9 @@ public sealed class LockerWorker : BackgroundService
             }
             else
             {
-                _logger.LogError("启动失败：{Error}", error);
+                _logger.LogError("启动失败：{Error}", result.Error);
+                if (_config.AuditLoggingEnabled)
+                    AuditLog.Write("LAUNCH_FAILED", Path.GetFileNameWithoutExtension(exeName), result.Error);
                 await writer.WriteLineAsync(IpcResponses.Error);
             }
         }
