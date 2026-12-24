@@ -158,9 +158,8 @@ public sealed class LockerWorker : BackgroundService
                 return;
             }
 
-            // 只同步 File 规则：IFEO 按 exe 文件名匹配，目录规则无法表达
             var exeNames = config.ProtectedApps
-                .Where(a => a.RuleType == RuleType.File && !string.IsNullOrWhiteSpace(a.FileName))
+                .Where(a => !string.IsNullOrWhiteSpace(a.FileName))
                 .Select(a => a.FileName)
                 .ToList();
 
@@ -983,7 +982,6 @@ public sealed class LockerWorker : BackgroundService
                 ProtectedApps = config.ProtectedApps.Select(a => new ProtectedApp
                 {
                     Id = a.Id,
-                    RuleType = a.RuleType,
                     DisplayName = a.DisplayName,
                     ExecutablePath = a.ExecutablePath,
                     FileName = a.FileName,
@@ -1494,11 +1492,7 @@ public sealed class LockerWorker : BackgroundService
             return;
         }
 
-        // 只处理 File 规则：IFEO 按 exe 文件名匹配，目录规则无法表达
-        var exeNames = config.ProtectedApps
-            .Where(a => a.RuleType == RuleType.File && !string.IsNullOrWhiteSpace(a.FileName))
-            .Select(a => a.FileName)
-            .ToList();
+        var exeNames = config.ProtectedApps.Select(a => a.FileName).ToList();
 
         // 启用 IFEO 但没有任何受保护应用时，注册必然为 0 个。
         // 直接返回错误，避免 UI 提示「已为 0 个应用注册」却把开关置为开启。
