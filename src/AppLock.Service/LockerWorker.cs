@@ -158,8 +158,10 @@ public sealed class LockerWorker : BackgroundService
                 return;
             }
 
+            // 只同步「启用」的应用：停用的应用不应注册 IFEO，
+            // 否则用户停用后仍会被 Launcher 拦截并要求输入密码。
             var exeNames = config.ProtectedApps
-                .Where(a => !string.IsNullOrWhiteSpace(a.FileName))
+                .Where(a => a.Enabled && !string.IsNullOrWhiteSpace(a.FileName))
                 .Select(a => a.FileName)
                 .ToList();
 
@@ -1492,7 +1494,11 @@ public sealed class LockerWorker : BackgroundService
             return;
         }
 
-        var exeNames = config.ProtectedApps.Select(a => a.FileName).ToList();
+        // 只处理「启用」的应用：停用的应用不应注册 IFEO
+        var exeNames = config.ProtectedApps
+            .Where(a => a.Enabled && !string.IsNullOrWhiteSpace(a.FileName))
+            .Select(a => a.FileName)
+            .ToList();
 
         // 启用 IFEO 但没有任何受保护应用时，注册必然为 0 个。
         // 直接返回错误，避免 UI 提示「已为 0 个应用注册」却把开关置为开启。
