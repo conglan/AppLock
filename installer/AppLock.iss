@@ -97,10 +97,11 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 { ───────── 卸载密码验证 ─────────
   校验逻辑全部交给 AppLock.Service.exe 的 CLI 模式，
   安装脚本只负责收集密码并传递结果。
-  使用 TInputQueryWizardPage（Inno Setup 各版本稳定支持）。 }
 
-var
-  UninstallPasswordPage: TInputQueryWizardPage;
+  关键：必须在 InitializeUninstall 里验证，不能放在
+  InitializeUninstallProgressForm —— 后者在「进度窗体」显示时才调用，
+  此时向导页早已走完，CreateInputQueryPage 创建的页面永远不会显示，
+  密码校验形同虚设（任何人都能直接卸载）。 }
 
 function HasUninstallPassword(): Boolean;
 var
@@ -141,34 +142,85 @@ begin
   end;
 end;
 
-procedure InitializeUninstallProgressForm();
-begin
-  { 未设置卸载密码则跳过验证 }
-  if not HasUninstallPassword() then Exit;
-
-  UninstallPasswordPage := CreateInputQueryPage(wpWelcome,
-    '卸载验证', '此程序设置了卸载密码',
-    '请输入卸载密码以继续卸载。');
-  UninstallPasswordPage.Add('密码：', True);
-end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
+{ 卸载入口：先验证密码，失败则直接中止卸载。
+  静默卸载（/SILENT、/VERYSILENT）无法交互输入密码，一律拒绝，
+  否则「静默卸载」就成了绕过密码的后门。 }
+function InitializeUninstall(): Boolean;
+var
+  Form: TSetupForm;
+  PasswordEdit: TPasswordEdit;
+  OkButton, CancelButton: TButton;
+  PromptLabel: TLabel;
 begin
   Result := True;
 
-  if Assigned(UninstallPasswordPage) and (CurPageID = UninstallPasswordPage.ID) then
-  begin
-    if UninstallPasswordPage.Values[0] = '' then
-    begin
-      MsgBox('密码不能为空。', mbError, MB_OK);
-      Result := False;
-      Exit;
-    end;
+  { 未设置卸载密码：允许卸载 }
+  if not HasUninstallPassword() then Exit;
 
-    if not VerifyUninstallPassword(UninstallPasswordPage.Values[0]) then
+  { 静默卸载无法输入密码，直接拒绝 }
+  if UninstallSilent() then
+  begin
+    MsgBox('此程序设置了卸载密码，无法静默卸载。', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+
+  { 用原生窗体收集密码：卸载向导页在 InitializeUninstall 阶段尚未创建，
+    因此这里自建一个最小对话框，而不是 CreateInputQueryPage。
+    注意：CreateCustomForm 自 6.6.0 起要求宽高作为参数传入，
+    且会自动缩放，不能再对宽高调用 ScaleX/ScaleY。 }
+  Form := CreateCustomForm(360, 140, False, False);
+  try
+    Form.Caption := '卸载验证 - AppLock';
+    Form.Position := poScreenCenter;
+
+    PromptLabel := TLabel.Create(Form);
+    PromptLabel.Parent := Form;
+    PromptLabel.Left := ScaleX(16);
+    PromptLabel.Top := ScaleY(16);
+    PromptLabel.Width := ScaleX(328);
+    PromptLabel.Caption := '此程序设置了卸载密码，请输入密码以继续卸载：';
+
+    PasswordEdit := TPasswordEdit.Create(Form);
+    PasswordEdit.Parent := Form;
+    PasswordEdit.Left := ScaleX(16);
+    PasswordEdit.Top := ScaleY(48);
+    PasswordEdit.Width := ScaleX(328);
+
+    OkButton := TButton.Create(Form);
+    OkButton.Parent := Form;
+    OkButton.Caption := '确定';
+    OkButton.Left := ScaleX(184);
+    OkButton.Top := ScaleY(92);
+    OkButton.Width := ScaleX(75);
+    OkButton.Default := True;
+    OkButton.ModalResult := mrOk;
+
+    CancelButton := TButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Caption := '取消';
+    CancelButton.Left := ScaleX(269);
+    CancelButton.Top := ScaleY(92);
+    CancelButton.Width := ScaleX(75);
+    CancelButton.Cancel := True;
+    CancelButton.ModalResult := mrCancel;
+
+    { 循环直到密码正确或用户取消 }
+    while True do
     begin
+      PasswordEdit.Text := '';
+      if Form.ShowModal() <> mrOk then
+      begin
+        Result := False;
+        Exit;
+      end;
+
+      if VerifyUninstallPassword(PasswordEdit.Text) then
+        Exit;
+
       MsgBox('卸载密码不正确。', mbError, MB_OK);
-      Result := False;
     end;
+  finally
+    Form.Free();
   end;
 end;
